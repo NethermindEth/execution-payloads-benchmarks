@@ -69,7 +69,17 @@ def test_optional_client_resource_proof_reads_live_kernel_status_before_stop(
     tmp_path: Path, monkeypatch
 ):
     monkeypatch.setenv("EXPB_PK64_RESOURCE_PROOF", "1")
-    container = Mock(attrs={"State": {"Pid": 12345, "ExitCode": 0}, "Mounts": []})
+    container = Mock(
+        attrs={
+            "State": {"Pid": 12345, "ExitCode": 0},
+            "Mounts": [],
+            "Image": "sha256:pinned",
+            "Config": {
+                "Cmd": ["--TraceStore.Enabled=false", "--Password=secret"],
+                "Env": ["NETHERMIND_PK64_STATE_COORDINATED=false", "PRIVATEKEY=secret"],
+            },
+        }
+    )
     config = Mock(docker_client=Mock())
     config.docker_client.containers.get.return_value = container
     config.get_execution_client_container_name.return_value = "nethermind"
@@ -98,4 +108,7 @@ def test_optional_client_resource_proof_reads_live_kernel_status_before_stop(
         "VmHWM": "2048 kB",
         "VmRSS": "1024 kB",
     }
+    assert proof.kwargs["image_id"] == "sha256:pinned"
+    assert proof.kwargs["selected_flags"] == ["--TraceStore.Enabled=false"]
+    assert proof.kwargs["selected_env"] == ["NETHERMIND_PK64_STATE_COORDINATED=false"]
     container.remove.assert_called_once_with(force=True)

@@ -1596,7 +1596,11 @@ class Executor:
                 memory = {key: value.strip() for line in status.splitlines()
                           if ":" in line for key, value in [line.split(":", 1)]
                           if key in {"Name", "VmHWM", "VmRSS", "VmPeak", "VmSize"}}
+                runtime_config = container.attrs.get("Config", {})
+                flags = [arg for arg in runtime_config.get("Cmd", []) if arg.startswith(("--TraceStore.", "--FlatDb.History"))]
+                env = [item for item in runtime_config.get("Env", []) if item.startswith(("NETHERMIND_PK64_STATE_COORDINATED=", "NETHERMIND_PK64_FINALIZED_BUFFER_MIB="))]
                 self.log.info("PK64 client resources before stop", container=name, host_pid=pid, process_status=memory,
+                              image_id=container.attrs.get("Image"), selected_flags=flags, selected_env=env,
                               scope="kernel whole-process before-stop HWM, not index heap or shutdown-inclusive peak")
             except Exception as error:
                 self.log.warning("PK64 client resource proof unavailable", container=name, error=str(error))
