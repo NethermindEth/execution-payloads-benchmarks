@@ -46,7 +46,7 @@ def response_for(*args, **kwargs):
         if params[1] == 999:
             return Mock(
                 json=lambda: {
-                    "error": {"code": -32000, "message": "uncaptured history"}
+                    "error": {"code": -32002, "message": "uncaptured history"}
                 }
             )
         value = {"txs": [{"hash": "tx" + params[0][7:]}]}
@@ -103,3 +103,23 @@ def test_oom_or_non_sigkill_exit_does_not_become_recovery_proof():
     ):
         executor._pk64_crash_reopen(container, "http://owned-client")
     container.start.assert_not_called()
+
+
+def test_recovered_rpc_can_wait_for_background_selection_without_extra_execution():
+    executor, container = fixture()
+    pending = True
+
+    def reply(*args, **kwargs):
+        nonlocal pending
+        if kwargs["json"]["method"] == "ots_searchTransactionsAfter" and pending:
+            pending = False
+            return Mock(
+                json=lambda: {
+                    "error": {"code": -32002, "message": "background coverage pending"}
+                }
+            )
+        return response_for(*args, **kwargs)
+
+    with patch("requests.post", side_effect=reply), patch("time.sleep") as pause:
+        executor._pk64_crash_reopen(container, "http://owned-client")
+    pause.assert_called_once_with(0.25)

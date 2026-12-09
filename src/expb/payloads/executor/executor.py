@@ -1899,14 +1899,21 @@ class Executor:
             receipt, _ = call("eth_getTransactionReceipt", [witness["transactionHash"]])
             if receipt["result"]["blockHash"] != witness["blockHash"]:
                 raise RuntimeError("Recovered receipt identity changed")
-            reply, elapsed = call("ots_searchTransactionsAfter", [witness["address"], witness["number"] - 1, 1])
+            ready_deadline = time.monotonic() + 30
+            while True:
+                reply, elapsed = call("ots_searchTransactionsAfter", [witness["address"], witness["number"] - 1, 1], allow_error=True)
+                if "error" not in reply:
+                    break
+                if reply["error"].get("code") != -32002 or time.monotonic() >= ready_deadline:
+                    raise RuntimeError(f"Recovered membership RPC unavailable: {reply['error']}")
+                time.sleep(0.25)
             hashes = {tx["hash"].lower() for tx in reply["result"]["txs"]}
             if witness["transactionHash"].lower() not in hashes:
                 raise RuntimeError("Recovered historical/recent membership witness missing")
             witness["coldOtsRpcMs"] = elapsed
         outside, _ = call("ots_searchTransactionsAfter", [witnesses[0]["address"], first - 2, 1], allow_error=True)
-        if "error" not in outside:
-            raise RuntimeError("Partial index silently certified uncaptured history")
+        if outside.get("error", {}).get("code") != -32002:
+            raise RuntimeError("Partial index did not explicitly refuse uncaptured history")
         container.reload()
         if container.id != initial_id or not container.attrs.get("State", {}).get("Running"):
             raise RuntimeError("Recovered client identity changed")
