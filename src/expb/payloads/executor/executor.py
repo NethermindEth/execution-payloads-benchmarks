@@ -1828,6 +1828,92 @@ class Executor:
         self.remove_directories()
         self.log.info("Cleanup completed")
 
+    def _pk64_crash_reopen(self, container, rpc_url: str) -> None:
+        """Owned post-measure process-death and RPC diagnostic."""
+        name = self.config.get_execution_client_container_name()
+        container.reload()
+        initial_id = container.id
+        state = container.attrs.get("State", {})
+        env = container.attrs.get("Config", {}).get("Env", [])
+        if (not name.startswith("expb-executor-nethermind-flat-fusaka-feature-ots-pk64-state-coordinated-")
+                or container.name != name or re.fullmatch(r"[0-9a-f]{64}", initial_id) is None
+                or "expb" not in container.attrs.get("Config", {}).get("Labels", {})
+                or self.config.startup_block is None
+                or "NETHERMIND_PK64_STATE_COORDINATED=true" not in env
+                or not state.get("Running") or state.get("OOMKilled")):
+            raise ValueError("Refusing crash diagnostic outside owned PK64 scenario")
+
+        def call(method, params, allow_error=False):
+            started = time.perf_counter()
+            response = requests.post(rpc_url, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, timeout=20)
+            response.raise_for_status()
+            result = response.json()
+            if "error" in result and not allow_error:
+                raise ValueError(f"PK64 diagnostic RPC {method} failed: {result['error']}")
+            return result, (time.perf_counter() - started) * 1000
+
+        before, _ = call("eth_blockNumber", [])
+        head = int(before["result"], 16)
+        first = self.config.startup_block + 1
+        if head != self.config.startup_block + self.config.k6_payloads_amount:
+            raise ValueError("Crash diagnostic requires the complete measured head")
+        witnesses = []
+        for number in [first, head]:
+            reply, _ = call("eth_getBlockByNumber", [hex(number), True])
+            block = reply["result"]
+            if not block or not block["transactions"]:
+                raise ValueError("Crash RPC witness requires a nonempty canonical block")
+            tx = block["transactions"][0]
+            receipt, _ = call("eth_getTransactionReceipt", [tx["hash"]])
+            if receipt["result"]["blockHash"] != block["hash"]:
+                raise ValueError("Pre-crash receipt/canonical block mismatch")
+            witnesses.append({"number": number, "blockHash": block["hash"], "transactionHash": tx["hash"], "address": tx["from"]})
+        self.log.info("PK64 actual client SIGKILL requested", container=name, container_id=initial_id, head=head, witnesses=witnesses,
+                      scope="owned Ethereum/FlatDb process death, not power loss; diagnostic excluded from timing")
+        container.kill(signal="SIGKILL")
+        result = container.wait(timeout=30)
+        container.reload()
+        if (container.id != initial_id or result.get("StatusCode") != 137
+                or container.attrs.get("State", {}).get("OOMKilled") or container.attrs.get("State", {}).get("Running")):
+            raise RuntimeError("Expected exact owned SIGKILL137, not OOM")
+        container.start()
+        deadline = time.monotonic() + 180
+        recovered = None
+        while time.monotonic() < deadline:
+            try:
+                reply, _ = call("eth_blockNumber", [])
+                recovered = int(reply["result"], 16)
+                if recovered == head:
+                    break
+                if recovered > head:
+                    raise RuntimeError("Diagnostic replay advanced beyond the input head")
+            except (requests.RequestException, ValueError, KeyError):
+                pass
+            time.sleep(0.25)
+        if recovered != head:
+            raise RuntimeError(f"Ordinary recovery failed to regain head {head}; got {recovered}")
+        for witness in witnesses:
+            reply, _ = call("eth_getBlockByNumber", [hex(witness["number"]), False])
+            if reply["result"]["hash"] != witness["blockHash"]:
+                raise RuntimeError("Recovered canonical block identity changed")
+            receipt, _ = call("eth_getTransactionReceipt", [witness["transactionHash"]])
+            if receipt["result"]["blockHash"] != witness["blockHash"]:
+                raise RuntimeError("Recovered receipt identity changed")
+            reply, elapsed = call("ots_searchTransactionsAfter", [witness["address"], witness["number"] - 1, 1])
+            hashes = {tx["hash"].lower() for tx in reply["result"]["txs"]}
+            if witness["transactionHash"].lower() not in hashes:
+                raise RuntimeError("Recovered historical/recent membership witness missing")
+            witness["coldOtsRpcMs"] = elapsed
+        outside, _ = call("ots_searchTransactionsAfter", [witnesses[0]["address"], first - 2, 1], allow_error=True)
+        if "error" not in outside:
+            raise RuntimeError("Partial index silently certified uncaptured history")
+        container.reload()
+        if container.id != initial_id or not container.attrs.get("State", {}).get("Running"):
+            raise RuntimeError("Recovered client identity changed")
+        self.log.info("PK64 actual crash reopen and RPC witnesses PASS", container=name, container_id=initial_id, recovered_head=recovered,
+                      witnesses=witnesses, partial_history_refusal=outside["error"],
+                      limits="two external-address membership/receipt witnesses only, not full-history independent oracle or power-loss proof")
+
     # Scenario Execution
     def execute_scenario(
         self,
@@ -2079,6 +2165,8 @@ class Executor:
                 per_payload_metrics_logs=options.per_payload_metrics_logs,
             )
 
+            if os.environ.get("EXPB_PK64_CRASH_REOPEN") == "1":
+                self._pk64_crash_reopen(execution_client_container, execution_client_rpc_url)
             self._log_system_diagnostics("System state after benchmark")
             self.log.info(
                 "Payloads execution completed",
