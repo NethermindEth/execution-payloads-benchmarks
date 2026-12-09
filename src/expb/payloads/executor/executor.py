@@ -2172,6 +2172,18 @@ class Executor:
                 per_payload_metrics_logs=options.per_payload_metrics_logs,
             )
 
+            if os.environ.get("EXPB_PK64_FINAL_SSE_FLUSH") == "1":
+                deadline = time.monotonic() + 5
+                while True:
+                    response = requests.get(payload_server_url + "/flush-client-metric", timeout=2)
+                    response.raise_for_status()
+                    final_metric = response.json()
+                    if final_metric.get("processing_ms") is not None:
+                        self.log.info("PK64 final SSE metric flushed", **final_metric)
+                        break
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("Final SSE processing metric unavailable; refusing partial timing data")
+                    time.sleep(0.1)
             if os.environ.get("EXPB_PK64_CRASH_REOPEN") == "1":
                 self._pk64_crash_reopen(execution_client_container, execution_client_rpc_url)
             self._log_system_diagnostics("System state after benchmark")

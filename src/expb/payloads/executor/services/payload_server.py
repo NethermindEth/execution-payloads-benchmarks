@@ -323,6 +323,21 @@ def warmup_block(idx, simulate_json):
 # processing time when the next /next request arrives.
 _prev_block_number = None
 _prev_idx = None
+_prev_metric_emitted = False
+
+
+def previous_client_processing_ms():
+    global _prev_metric_emitted
+    if (not sse_client or _prev_block_number is None
+            or _prev_idx is None or _prev_idx < CLIENT_SSE_SKIP):
+        return None
+    processing_ms = sse_client.get_processing_ms(_prev_block_number)
+    if processing_ms is not None and not _prev_metric_emitted:
+        print(f"[payload-server] client_metric block_number={_prev_block_number} processing_ms={processing_ms:.1f}", flush=True)
+        _prev_metric_emitted = True
+    elif processing_ms is None:
+        print(f"[payload-server] client_metric block_number={_prev_block_number} not yet available", flush=True)
+    return processing_ms
 
 
 class RequestHandler(BaseHTTPRequestHandler):
@@ -337,13 +352,19 @@ class RequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/plain")
             self.end_headers()
             self.wfile.write(b"ok")
+        elif self.path == "/flush-client-metric":
+            processing_ms = previous_client_processing_ms()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"block_number": _prev_block_number, "processing_ms": processing_ms}).encode())
         elif self.path == "/next":
             self._handle_next()
         else:
             self.send_error(404, "Not Found")
 
     def _handle_next(self):
-        global reader, sse_client, _prev_block_number, _prev_idx
+        global reader, sse_client, _prev_block_number, _prev_idx, _prev_metric_emitted
         result = reader.next_pair()
 
         if result is None:
@@ -379,26 +400,14 @@ class RequestHandler(BaseHTTPRequestHandler):
         # finishes processing, so by the time K6 calls /next again the
         # event should have arrived.
         # Skip warmup blocks (prev_idx < CLIENT_SSE_SKIP).
-        if (sse_client and _prev_block_number is not None
-                and _prev_idx is not None and _prev_idx >= CLIENT_SSE_SKIP):
-            processing_ms = sse_client.get_processing_ms(_prev_block_number)
-            if processing_ms is not None:
-                meta["prev_client_processing_ms"] = processing_ms
-                print(
-                    f"[payload-server] client_metric block_number={_prev_block_number} "
-                    f"processing_ms={processing_ms:.1f}",
-                    flush=True,
-                )
-            else:
-                print(
-                    f"[payload-server] client_metric block_number={_prev_block_number} "
-                    f"not yet available",
-                    flush=True,
-                )
+        processing_ms = previous_client_processing_ms()
+        if processing_ms is not None:
+            meta["prev_client_processing_ms"] = processing_ms
 
         # Remember current block number and index for next iteration
         _prev_block_number = meta.get("block_number")
         _prev_idx = idx
+        _prev_metric_emitted = False
 
         # Drop OS page cache before the block (cold storage mode)
         dc_ok, dc_ms, dc_err = drop_caches_block(idx)
