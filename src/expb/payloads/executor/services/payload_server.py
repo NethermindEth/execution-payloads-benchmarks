@@ -324,17 +324,21 @@ def warmup_block(idx, simulate_json):
 _prev_block_number = None
 _prev_idx = None
 _prev_metric_emitted = False
+_prev_metric_value = None
 
 
 def previous_client_processing_ms():
-    global _prev_metric_emitted
+    global _prev_metric_emitted, _prev_metric_value
     if (not sse_client or _prev_block_number is None
             or _prev_idx is None or _prev_idx < CLIENT_SSE_SKIP):
         return None
+    if _prev_metric_emitted:
+        return _prev_metric_value
     processing_ms = sse_client.get_processing_ms(_prev_block_number)
     if processing_ms is not None and not _prev_metric_emitted:
         print(f"[payload-server] client_metric block_number={_prev_block_number} processing_ms={processing_ms:.1f}", flush=True)
         _prev_metric_emitted = True
+        _prev_metric_value = processing_ms
     elif processing_ms is None:
         print(f"[payload-server] client_metric block_number={_prev_block_number} not yet available", flush=True)
     return processing_ms
@@ -364,7 +368,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             self.send_error(404, "Not Found")
 
     def _handle_next(self):
-        global reader, sse_client, _prev_block_number, _prev_idx, _prev_metric_emitted
+        global reader, sse_client, _prev_block_number, _prev_idx, _prev_metric_emitted, _prev_metric_value
         result = reader.next_pair()
 
         if result is None:
@@ -408,6 +412,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         _prev_block_number = meta.get("block_number")
         _prev_idx = idx
         _prev_metric_emitted = False
+        _prev_metric_value = None
 
         # Drop OS page cache before the block (cold storage mode)
         dc_ok, dc_ms, dc_err = drop_caches_block(idx)

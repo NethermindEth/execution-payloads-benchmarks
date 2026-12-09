@@ -18,9 +18,10 @@ def server(monkeypatch):
 
 def test_terminal_metric_can_be_flushed_once_without_next_payload(monkeypatch, capsys):
     module = server(monkeypatch)
-    module["sse_client"].get_processing_ms.return_value = 12.5
+    module["sse_client"].get_processing_ms.side_effect = [12.5, None]
     assert module["previous_client_processing_ms"]() == 12.5
     assert module["previous_client_processing_ms"]() == 12.5
+    module["sse_client"].get_processing_ms.assert_called_once_with(123)
     assert (
         capsys.readouterr().out.count(
             "client_metric block_number=123 processing_ms=12.5"
