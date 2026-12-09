@@ -1,3 +1,4 @@
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -40,7 +41,10 @@ class OverlaySnapshotService(SnapshotService):
             exist_ok=True,
         )
 
-        # Mount overlay
+        # Volatile overlays skip sync and cannot measure durability-sensitive workloads.
+        volatile = os.environ.get("EXPB_OVERLAY_VOLATILE", "1")
+        if volatile not in {"0", "1"}:
+            raise ValueError("EXPB_OVERLAY_VOLATILE must be 0 or 1")
         device_name = name
         mount_command = " ".join(
             [
@@ -56,13 +60,22 @@ class OverlaySnapshotService(SnapshotService):
                         f"workdir={self.overlay_work_dir.resolve()}",
                         "redirect_dir=on",
                         "metacopy=on",
-                        "volatile",
+                        *(["volatile"] if volatile == "1" else []),
                     ]
                 ),
                 str(self.overlay_merged_dir.resolve()),
             ]
         )
         subprocess.run(mount_command, check=True, shell=True)
+        if volatile == "0":
+            mounted = subprocess.check_output(
+                ["findmnt", "-T", str(self.overlay_merged_dir.resolve()), "-n", "-o", "FSTYPE,OPTIONS"],
+                text=True,
+            ).strip()
+            fields = mounted.split()
+            if len(fields) != 2 or fields[0] != "overlay" or "volatile" in fields[1].split(","):
+                raise RuntimeError(f"Expected nonvolatile overlay, got {mounted}")
+            print(f"EXPB_NONVOLATILE_OVERLAY {mounted}", flush=True)
 
         return self.overlay_merged_dir
 
