@@ -1587,6 +1587,20 @@ class Executor:
         except Exception as e:
             self.log.error("Failed to read container attrs", container=name, error=e)
 
+        if os.environ.get("EXPB_PK64_RESOURCE_PROOF") == "1" and name == self.config.get_execution_client_container_name():
+            try:
+                pid = int(container.attrs.get("State", {}).get("Pid", 0))
+                if pid <= 0:
+                    raise ValueError("Client has no live host PID")
+                status = Path(f"/proc/{pid}/status").read_text()
+                memory = {key: value.strip() for line in status.splitlines()
+                          if ":" in line for key, value in [line.split(":", 1)]
+                          if key in {"Name", "VmHWM", "VmRSS", "VmPeak", "VmSize"}}
+                self.log.info("PK64 client resources before stop", container=name, host_pid=pid, process_status=memory,
+                              scope="kernel whole-process before-stop HWM, not index heap or shutdown-inclusive peak")
+            except Exception as error:
+                self.log.warning("PK64 client resource proof unavailable", container=name, error=str(error))
+
         try:
             container.stop(timeout=stop_timeout)
         except docker.errors.NotFound:

@@ -4,7 +4,9 @@ from unittest.mock import Mock, patch
 from expb.payloads.executor.executor import Executor
 
 
-def test_cleanup_stops_rpc_consumers_before_client_and_preserves_metrics(tmp_path: Path):
+def test_cleanup_stops_rpc_consumers_before_client_and_preserves_metrics(
+    tmp_path: Path,
+):
     config = Mock(
         executor_name="scenario",
         outputs_dir=tmp_path,
@@ -24,7 +26,7 @@ def test_cleanup_stops_rpc_consumers_before_client_and_preserves_metrics(tmp_pat
         lifecycle.append(name)
         if name == "k6":
             kwargs["line_callback"](
-                'EXPB_PER_PAYLOAD_METRIC idx=7 gas_used=123 processing_ms=45.6\n'
+                "EXPB_PER_PAYLOAD_METRIC idx=7 gas_used=123 processing_ms=45.6\n"
             )
         return []
 
@@ -61,3 +63,39 @@ def test_cleanup_stops_rpc_consumers_before_client_and_preserves_metrics(tmp_pat
     assert teardown_calls[0].kwargs["line_callback"] is not None
     assert teardown_calls[1].kwargs["log_file"] == tmp_path / "payload-server.log"
     print_table.assert_called_once_with([(7, "123", "45.6")])
+
+
+def test_optional_client_resource_proof_reads_live_kernel_status_before_stop(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setenv("EXPB_PK64_RESOURCE_PROOF", "1")
+    container = Mock(attrs={"State": {"Pid": 12345, "ExitCode": 0}, "Mounts": []})
+    config = Mock(docker_client=Mock())
+    config.docker_client.containers.get.return_value = container
+    config.get_execution_client_container_name.return_value = "nethermind"
+    logger = Mock()
+    executor = Executor(config=config, logger=logger)
+    order = []
+
+    def status(path):
+        assert str(path) == "/proc/12345/status"
+        order.append("status")
+        return (
+            "Name:\tNethermind\nVmHWM:\t2048 kB\nVmRSS:\t1024 kB\nPrivate:\tignored\n"
+        )
+
+    container.stop.side_effect = lambda **kwargs: order.append("stop")
+    with patch.object(Path, "read_text", status):
+        executor._teardown_container("nethermind")
+    assert order == ["status", "stop"]
+    proof = next(
+        call
+        for call in logger.info.call_args_list
+        if call.args[0] == "PK64 client resources before stop"
+    )
+    assert proof.kwargs["process_status"] == {
+        "Name": "Nethermind",
+        "VmHWM": "2048 kB",
+        "VmRSS": "1024 kB",
+    }
+    container.remove.assert_called_once_with(force=True)
