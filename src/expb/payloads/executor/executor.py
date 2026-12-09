@@ -976,6 +976,12 @@ class Executor:
         rpc_available = False
         last_head = None
         for attempt in range(1, max_attempts + 1):
+            if os.environ.get("EXPB_PK64_AUTHORITY_DEADLINE_UTC") and (attempt == 1 or attempt % 5 == 0):
+                client = self.config.docker_client.containers.get(self.config.get_execution_client_container_name())
+                client.reload()
+                state = client.attrs.get("State", {})
+                if state.get("Status") in {"exited", "dead"}:
+                    raise RuntimeError(f"PK64 client exited before RPC startup: exit={state.get('ExitCode')}")
             try:
                 response = requests.post(
                     execution_client_rpc_url,

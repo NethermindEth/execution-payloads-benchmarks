@@ -1,3 +1,5 @@
+import os
+
 from expb.clients.client_config import (
     CLIENT_ENGINE_PORT,
     CLIENT_METRICS_PORT,
@@ -68,4 +70,7 @@ class NethermindConfig(ClientConfig):
                     "--Init.BaseDbPath=mainnet",
                 ]
             )
-        return self.default_command + command + extra_flags
+        defaults = self.default_command
+        if os.environ.get("EXPB_PK64_ENABLE_OTS") == "1":
+            defaults = [flag + ",Ots" if flag.startswith("--JsonRpc.EnabledModules=") and "Ots" not in flag.split("=", 1)[1].split(",") else flag for flag in defaults]
+        return defaults + command + extra_flags
