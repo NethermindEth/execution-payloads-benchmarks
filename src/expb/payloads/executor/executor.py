@@ -413,7 +413,12 @@ class Executor:
                 raise ValueError(
                     "Explicit EventPipe profile requires standalone collection and a known profile"
                 )
-            return ["--profile", profile]
+            args = ["--profile", profile]
+            if profile.startswith("gc-"):
+                args.extend(
+                    ["--providers", "System.Runtime:0:4:EventCounterIntervalSec=1"]
+                )
+            return args
         if dottrace:
             return [
                 "--clrevents",

@@ -19,7 +19,10 @@ def test_standalone_profile_is_explicit_and_does_not_start_second_profiler(
     monkeypatch, profile
 ):
     monkeypatch.setenv("EXPB_DOTNET_TRACE_PROFILE", profile)
-    assert Executor._dotnet_trace_capture_args(False) == ["--profile", profile]
+    expected = ["--profile", profile]
+    if profile.startswith("gc-"):
+        expected += ["--providers", "System.Runtime:0:4:EventCounterIntervalSec=1"]
+    assert Executor._dotnet_trace_capture_args(False) == expected
     with pytest.raises(ValueError):
         Executor._dotnet_trace_capture_args(True)
 
