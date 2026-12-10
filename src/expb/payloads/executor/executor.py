@@ -53,9 +53,7 @@ EXPB_LABEL = "expb"
 NO_RESTART_POLICY = {"Name": "no"}
 
 # Matches the type signal.getsignal() returns / signal.signal() accepts.
-SignalHandler = (
-    Callable[[int, FrameType | None], Any] | int | signal.Handlers | None
-)
+SignalHandler = Callable[[int, FrameType | None], Any] | int | signal.Handlers | None
 
 
 class ExecutorExecuteOptions:
@@ -178,9 +176,7 @@ class Executor:
                 "/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq"
             )
             if max_freq_path.exists():
-                diag["scaling_max_freq_khz"] = int(
-                    max_freq_path.read_text().strip()
-                )
+                diag["scaling_max_freq_khz"] = int(max_freq_path.read_text().strip())
 
             temp_path = Path("/sys/class/thermal/thermal_zone0/temp")
             if temp_path.exists():
@@ -188,9 +184,7 @@ class Executor:
 
             online_cpus = []
             offline_cpus = []
-            for p in sorted(
-                glob.glob("/sys/devices/system/cpu/cpu[0-9]*/online")
-            ):
+            for p in sorted(glob.glob("/sys/devices/system/cpu/cpu[0-9]*/online")):
                 cpu_id = int(p.split("/cpu")[2].split("/")[0])
                 if Path(p).read_text().strip() == "1":
                     online_cpus.append(cpu_id)
@@ -213,9 +207,7 @@ class Executor:
                         "Dirty",
                         "Writeback",
                     ):
-                        diag[f"mem_{key.lower()}_mb"] = (
-                            int(line.split()[1]) // 1024
-                        )
+                        diag[f"mem_{key.lower()}_mb"] = int(line.split()[1]) // 1024
 
             stat_path = Path("/proc/stat")
             if stat_path.exists():
@@ -244,7 +236,9 @@ class Executor:
     def _check_cpu_governor(self) -> None:
         """Log a warning if any CPU is not using the 'performance' governor."""
         try:
-            governor_path = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+            governor_path = Path(
+                "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"
+            )
             if not governor_path.exists():
                 return
             governor = governor_path.read_text().strip()
@@ -295,9 +289,7 @@ class Executor:
             if result.returncode != 0:
                 return
             active_noisy = [
-                timer
-                for timer in self.NOISY_TIMERS
-                if timer in result.stdout
+                timer for timer in self.NOISY_TIMERS if timer in result.stdout
             ]
             if active_noisy:
                 self.log.warning(
@@ -382,7 +374,7 @@ class Executor:
                     if start == -1 or not line.endswith("]"):
                         continue
                     # ".../shared/Microsoft.NETCore.App" -> the root above "shared"
-                    root = Path(line[start + 1:-1]).parent.parent
+                    root = Path(line[start + 1 : -1]).parent.parent
                     if self._is_dotnet_root(root):
                         self._dotnet_root_cache = str(root)
                         return self._dotnet_root_cache
@@ -404,6 +396,26 @@ class Executor:
             if root is not None:
                 env["DOTNET_ROOT"] = root
         return env
+
+    @staticmethod
+    def _dotnet_trace_capture_args(dottrace: bool) -> list[str]:
+        profile = os.environ.get("EXPB_DOTNET_TRACE_PROFILE")
+        if profile:
+            if dottrace or profile not in {"gc-verbose", "gc-collect", "cpu-sampling"}:
+                raise ValueError(
+                    "Explicit EventPipe profile requires standalone collection and a known profile"
+                )
+            return ["--profile", profile]
+        if dottrace:
+            return [
+                "--clrevents",
+                os.environ.get(
+                    "EXPB_DOTNET_TRACE_CLREVENTS", "gc+contention+threading+exception"
+                ),
+                "--clreventlevel",
+                os.environ.get("EXPB_DOTNET_TRACE_CLREVENTLEVEL", "informational"),
+            ]
+        return ["--profile", "cpu-sampling"]
 
     def _ensure_dotnet_trace_installed(self) -> str:
         """Ensure the dotnet-trace global tool is installed, return the host path."""
@@ -451,15 +463,13 @@ class Executor:
             self.log.info("dotTrace installed", path=path)
         except FileNotFoundError:
             self.log.error(
-                "dotnet CLI not found, cannot install dotTrace. "
-                "Install .NET SDK first."
+                "dotnet CLI not found, cannot install dotTrace. Install .NET SDK first."
             )
             raise
         except subprocess.CalledProcessError as e:
             self.log.error("Failed to install dotTrace", stderr=e.stderr)
             raise
         return path
-
 
     def _container_labels(self) -> dict[str, str]:
         return {
@@ -570,17 +580,7 @@ class Executor:
             # EXPB_DOTNET_TRACE_CLREVENTS / EXPB_DOTNET_TRACE_CLREVENTLEVEL override the
             # runtime-event capture, e.g. "gc" at "verbose" adds GCAllocationTick for an
             # allocation-by-type profile of the whole run.
-            clrevents = os.environ.get(
-                "EXPB_DOTNET_TRACE_CLREVENTS", "gc+contention+threading+exception"
-            )
-            clreventlevel = os.environ.get(
-                "EXPB_DOTNET_TRACE_CLREVENTLEVEL", "informational"
-            )
-            capture_args = (
-                ["--clrevents", clrevents, "--clreventlevel", clreventlevel]
-                if dottrace
-                else ["--profile", "cpu-sampling"]
-            )
+            capture_args = self._dotnet_trace_capture_args(dottrace)
             collect_log = (dotnet_trace_dir / "dotnet-trace-collect.log").open("ab")
             # The listener must be up before the runtime starts: a connect-type
             # nosuspend port that finds nobody listening records nothing.
@@ -624,7 +624,7 @@ class Executor:
                 # and gets traced instead of the client. Scope the variable to the
                 # client only via an env(1) wrapper inside the launch chain.
                 separator = dottrace_entrypoint.index("--")
-                dottrace_entrypoint[separator + 1:separator + 1] = [
+                dottrace_entrypoint[separator + 1 : separator + 1] = [
                     "/usr/bin/env",
                     f"DOTNET_DiagnosticPorts={diag_ports_value}",
                 ]
@@ -646,7 +646,7 @@ class Executor:
             # into the client's symbolization.
             if dottrace_entrypoint is not None:
                 separator = dottrace_entrypoint.index("--")
-                dottrace_entrypoint[separator + 1:separator + 1] = [
+                dottrace_entrypoint[separator + 1 : separator + 1] = [
                     "/usr/bin/env",
                     *(f"{k}={v}" for k, v in self._PERF_CLIENT_ENV.items()),
                 ]
@@ -852,9 +852,7 @@ class Executor:
                 archive.seek(0)
                 container.put_archive(target_dir, archive.read())
             except (docker.errors.APIError, OSError, tarfile.TarError) as error:
-                self.log.warning(
-                    "could not place symbols", dso=name, error=str(error)
-                )
+                self.log.warning("could not place symbols", dso=name, error=str(error))
                 continue
             placed.append(name)
         self.log.info("runtime symbols placed", dsos=placed)
@@ -949,7 +947,9 @@ class Executor:
                         not isinstance(quantity, str)
                         or re.fullmatch(r"0x[0-9a-fA-F]+", quantity) is None
                     ):
-                        raise ValueError("First payload did not contain a block quantity")
+                        raise ValueError(
+                            "First payload did not contain a block quantity"
+                        )
                     return max(0, int(quantity, 16) - 1)
         return None
 
@@ -965,23 +965,37 @@ class Executor:
             "id": 1,
         }
         max_attempts = self.config.startup_wait + self.config.json_rpc_wait_max_retries
-        wait_for_head = self.config.startup_block is not None or self.config.startup_wait_for_head
+        wait_for_head = (
+            self.config.startup_block is not None or self.config.startup_wait_for_head
+        )
         parent_number = self.first_payload_parent_number() if wait_for_head else None
         required_block = max(
-            (block for block in (self.config.startup_block, parent_number) if block is not None),
+            (
+                block
+                for block in (self.config.startup_block, parent_number)
+                if block is not None
+            ),
             default=None,
         )
-        require_stable_head = self.config.startup_block is None and parent_number is not None
+        require_stable_head = (
+            self.config.startup_block is None and parent_number is not None
+        )
         previous_head = None
         rpc_available = False
         last_head = None
         for attempt in range(1, max_attempts + 1):
-            if os.environ.get("EXPB_PK64_AUTHORITY_DEADLINE_UTC") and (attempt == 1 or attempt % 5 == 0):
-                client = self.config.docker_client.containers.get(self.config.get_execution_client_container_name())
+            if os.environ.get("EXPB_PK64_AUTHORITY_DEADLINE_UTC") and (
+                attempt == 1 or attempt % 5 == 0
+            ):
+                client = self.config.docker_client.containers.get(
+                    self.config.get_execution_client_container_name()
+                )
                 client.reload()
                 state = client.attrs.get("State", {})
                 if state.get("Status") in {"exited", "dead"}:
-                    raise RuntimeError(f"PK64 client exited before RPC startup: exit={state.get('ExitCode')}")
+                    raise RuntimeError(
+                        f"PK64 client exited before RPC startup: exit={state.get('ExitCode')}"
+                    )
             try:
                 response = requests.post(
                     execution_client_rpc_url,
@@ -991,13 +1005,17 @@ class Executor:
                 )
                 if response.ok:
                     result = response.json()
-                    quantity = result.get("result") if isinstance(result, dict) else None
+                    quantity = (
+                        result.get("result") if isinstance(result, dict) else None
+                    )
                     if (
                         not isinstance(quantity, str)
                         or re.fullmatch(r"0x[0-9a-fA-F]+", quantity) is None
                         or "error" in result
                     ):
-                        raise ValueError("eth_blockNumber did not return a block quantity")
+                        raise ValueError(
+                            "eth_blockNumber did not return a block quantity"
+                        )
                     latest_block = int(quantity, 16)
                 else:
                     latest_block = None
@@ -1348,9 +1366,7 @@ class Executor:
             except requests.exceptions.ConnectionError:
                 pass
             time.sleep(0.1)
-        raise Exception(
-            f"Payload server is not ready after {max_attempts} attempts"
-        )
+        raise Exception(f"Payload server is not ready after {max_attempts} attempts")
 
     # Grafana K6 Setup
     def prepare_k6_script(self) -> None:
@@ -1522,14 +1538,18 @@ class Executor:
         return (idx, gas_used, processing_ms)
 
     @staticmethod
-    def _format_table_cell(value: str | int, width: int, align_right: bool = False) -> str:
+    def _format_table_cell(
+        value: str | int, width: int, align_right: bool = False
+    ) -> str:
         raw = str(value)
         if len(raw) >= width:
             return raw[:width]
         pad = " " * (width - len(raw))
         return f"{pad}{raw}" if align_right else f"{raw}{pad}"
 
-    def _print_per_payload_metrics_table(self, rows: list[tuple[int, str, str]]) -> None:
+    def _print_per_payload_metrics_table(
+        self, rows: list[tuple[int, str, str]]
+    ) -> None:
         if not rows:
             print("No per-payload metrics rows were collected.")
             return
@@ -1593,23 +1613,54 @@ class Executor:
         except Exception as e:
             self.log.error("Failed to read container attrs", container=name, error=e)
 
-        if os.environ.get("EXPB_PK64_RESOURCE_PROOF") == "1" and name == self.config.get_execution_client_container_name():
+        if (
+            os.environ.get("EXPB_PK64_RESOURCE_PROOF") == "1"
+            and name == self.config.get_execution_client_container_name()
+        ):
             try:
                 pid = int(container.attrs.get("State", {}).get("Pid", 0))
                 if pid <= 0:
                     raise ValueError("Client has no live host PID")
                 status = Path(f"/proc/{pid}/status").read_text()
-                memory = {key: value.strip() for line in status.splitlines()
-                          if ":" in line for key, value in [line.split(":", 1)]
-                          if key in {"Name", "VmHWM", "VmRSS", "VmPeak", "VmSize"}}
+                memory = {
+                    key: value.strip()
+                    for line in status.splitlines()
+                    if ":" in line
+                    for key, value in [line.split(":", 1)]
+                    if key in {"Name", "VmHWM", "VmRSS", "VmPeak", "VmSize"}
+                }
                 runtime_config = container.attrs.get("Config", {})
-                flags = [arg for arg in runtime_config.get("Cmd", []) if arg.startswith(("--TraceStore.", "--FlatDb.History"))]
-                env = [item for item in runtime_config.get("Env", []) if item.startswith(("NETHERMIND_PK64_STATE_COORDINATED=", "NETHERMIND_PK64_FINALIZED_BUFFER_MIB="))]
-                self.log.info("PK64 client resources before stop", container=name, host_pid=pid, process_status=memory,
-                              image_id=container.attrs.get("Image"), selected_flags=flags, selected_env=env,
-                              scope="kernel whole-process before-stop HWM, not index heap or shutdown-inclusive peak")
+                flags = [
+                    arg
+                    for arg in runtime_config.get("Cmd", [])
+                    if arg.startswith(("--TraceStore.", "--FlatDb.History"))
+                ]
+                env = [
+                    item
+                    for item in runtime_config.get("Env", [])
+                    if item.startswith(
+                        (
+                            "NETHERMIND_PK64_STATE_COORDINATED=",
+                            "NETHERMIND_PK64_FINALIZED_BUFFER_MIB=",
+                        )
+                    )
+                ]
+                self.log.info(
+                    "PK64 client resources before stop",
+                    container=name,
+                    host_pid=pid,
+                    process_status=memory,
+                    image_id=container.attrs.get("Image"),
+                    selected_flags=flags,
+                    selected_env=env,
+                    scope="kernel whole-process before-stop HWM, not index heap or shutdown-inclusive peak",
+                )
             except Exception as error:
-                self.log.warning("PK64 client resource proof unavailable", container=name, error=str(error))
+                self.log.warning(
+                    "PK64 client resource proof unavailable",
+                    container=name,
+                    error=str(error),
+                )
 
         try:
             container.stop(timeout=stop_timeout)
@@ -1654,9 +1705,7 @@ class Executor:
                             print(decoded_line, end="")
                 logs_stream.close()
             except Exception as e:
-                self.log.error(
-                    "Failed to save container logs", container=name, error=e
-                )
+                self.log.error("Failed to save container logs", container=name, error=e)
 
         try:
             container.remove(force=True)
@@ -1802,9 +1851,7 @@ class Executor:
             for volume in execution_client_mounts:
                 if volume.get("Type") == "volume":
                     try:
-                        self.config.docker_client.volumes.get(
-                            volume["Name"]
-                        ).remove()
+                        self.config.docker_client.volumes.get(volume["Name"]).remove()
                         self.log.debug(
                             "Cleaned execution client volume", volume=volume["Name"]
                         )
@@ -1814,7 +1861,6 @@ class Executor:
                             volume=volume.get("Name"),
                             error=e,
                         )
-
 
         if print_logs_to_console and print_per_payload_metrics_table:
             self._print_per_payload_metrics_table(per_payload_metrics_rows)
@@ -1841,21 +1887,33 @@ class Executor:
         initial_id = container.id
         state = container.attrs.get("State", {})
         env = container.attrs.get("Config", {}).get("Env", [])
-        if (not name.startswith("expb-executor-nethermind-flat-fusaka-feature-ots-pk64-state-coordinated-")
-                or container.name != name or re.fullmatch(r"[0-9a-f]{64}", initial_id) is None
-                or "expb" not in container.attrs.get("Config", {}).get("Labels", {})
-                or self.config.startup_block is None
-                or "NETHERMIND_PK64_STATE_COORDINATED=true" not in env
-                or not state.get("Running") or state.get("OOMKilled")):
+        if (
+            not name.startswith(
+                "expb-executor-nethermind-flat-fusaka-feature-ots-pk64-state-coordinated-"
+            )
+            or container.name != name
+            or re.fullmatch(r"[0-9a-f]{64}", initial_id) is None
+            or "expb" not in container.attrs.get("Config", {}).get("Labels", {})
+            or self.config.startup_block is None
+            or "NETHERMIND_PK64_STATE_COORDINATED=true" not in env
+            or not state.get("Running")
+            or state.get("OOMKilled")
+        ):
             raise ValueError("Refusing crash diagnostic outside owned PK64 scenario")
 
         def call(method, params, allow_error=False):
             started = time.perf_counter()
-            response = requests.post(rpc_url, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, timeout=20)
+            response = requests.post(
+                rpc_url,
+                json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+                timeout=20,
+            )
             response.raise_for_status()
             result = response.json()
             if "error" in result and not allow_error:
-                raise ValueError(f"PK64 diagnostic RPC {method} failed: {result['error']}")
+                raise ValueError(
+                    f"PK64 diagnostic RPC {method} failed: {result['error']}"
+                )
             return result, (time.perf_counter() - started) * 1000
 
         before, _ = call("eth_blockNumber", [])
@@ -1868,19 +1926,38 @@ class Executor:
             reply, _ = call("eth_getBlockByNumber", [hex(number), True])
             block = reply["result"]
             if not block or not block["transactions"]:
-                raise ValueError("Crash RPC witness requires a nonempty canonical block")
+                raise ValueError(
+                    "Crash RPC witness requires a nonempty canonical block"
+                )
             tx = block["transactions"][0]
             receipt, _ = call("eth_getTransactionReceipt", [tx["hash"]])
             if receipt["result"]["blockHash"] != block["hash"]:
                 raise ValueError("Pre-crash receipt/canonical block mismatch")
-            witnesses.append({"number": number, "blockHash": block["hash"], "transactionHash": tx["hash"], "address": tx["from"]})
-        self.log.info("PK64 actual client SIGKILL requested", container=name, container_id=initial_id, head=head, witnesses=witnesses,
-                      scope="owned Ethereum/FlatDb process death, not power loss; diagnostic excluded from timing")
+            witnesses.append(
+                {
+                    "number": number,
+                    "blockHash": block["hash"],
+                    "transactionHash": tx["hash"],
+                    "address": tx["from"],
+                }
+            )
+        self.log.info(
+            "PK64 actual client SIGKILL requested",
+            container=name,
+            container_id=initial_id,
+            head=head,
+            witnesses=witnesses,
+            scope="owned Ethereum/FlatDb process death, not power loss; diagnostic excluded from timing",
+        )
         container.kill(signal="SIGKILL")
         result = container.wait(timeout=30)
         container.reload()
-        if (container.id != initial_id or result.get("StatusCode") != 137
-                or container.attrs.get("State", {}).get("OOMKilled") or container.attrs.get("State", {}).get("Running")):
+        if (
+            container.id != initial_id
+            or result.get("StatusCode") != 137
+            or container.attrs.get("State", {}).get("OOMKilled")
+            or container.attrs.get("State", {}).get("Running")
+        ):
             raise RuntimeError("Expected exact owned SIGKILL137, not OOM")
         container.start()
         deadline = time.monotonic() + 180
@@ -1892,12 +1969,16 @@ class Executor:
                 if recovered == head:
                     break
                 if recovered > head:
-                    raise RuntimeError("Diagnostic replay advanced beyond the input head")
+                    raise RuntimeError(
+                        "Diagnostic replay advanced beyond the input head"
+                    )
             except (requests.RequestException, ValueError, KeyError):
                 pass
             time.sleep(0.25)
         if recovered != head:
-            raise RuntimeError(f"Ordinary recovery failed to regain head {head}; got {recovered}")
+            raise RuntimeError(
+                f"Ordinary recovery failed to regain head {head}; got {recovered}"
+            )
         for witness in witnesses:
             reply, _ = call("eth_getBlockByNumber", [hex(witness["number"]), False])
             if reply["result"]["hash"] != witness["blockHash"]:
@@ -1907,25 +1988,50 @@ class Executor:
                 raise RuntimeError("Recovered receipt identity changed")
             ready_deadline = time.monotonic() + 30
             while True:
-                reply, elapsed = call("ots_searchTransactionsAfter", [witness["address"], witness["number"] - 1, 1], allow_error=True)
+                reply, elapsed = call(
+                    "ots_searchTransactionsAfter",
+                    [witness["address"], witness["number"] - 1, 1],
+                    allow_error=True,
+                )
                 if "error" not in reply:
                     break
-                if reply["error"].get("code") != -32002 or time.monotonic() >= ready_deadline:
-                    raise RuntimeError(f"Recovered membership RPC unavailable: {reply['error']}")
+                if (
+                    reply["error"].get("code") != -32002
+                    or time.monotonic() >= ready_deadline
+                ):
+                    raise RuntimeError(
+                        f"Recovered membership RPC unavailable: {reply['error']}"
+                    )
                 time.sleep(0.25)
             hashes = {tx["hash"].lower() for tx in reply["result"]["txs"]}
             if witness["transactionHash"].lower() not in hashes:
-                raise RuntimeError("Recovered historical/recent membership witness missing")
+                raise RuntimeError(
+                    "Recovered historical/recent membership witness missing"
+                )
             witness["coldOtsRpcMs"] = elapsed
-        outside, _ = call("ots_searchTransactionsAfter", [witnesses[0]["address"], first - 2, 1], allow_error=True)
+        outside, _ = call(
+            "ots_searchTransactionsAfter",
+            [witnesses[0]["address"], first - 2, 1],
+            allow_error=True,
+        )
         if outside.get("error", {}).get("code") != -32002:
-            raise RuntimeError("Partial index did not explicitly refuse uncaptured history")
+            raise RuntimeError(
+                "Partial index did not explicitly refuse uncaptured history"
+            )
         container.reload()
-        if container.id != initial_id or not container.attrs.get("State", {}).get("Running"):
+        if container.id != initial_id or not container.attrs.get("State", {}).get(
+            "Running"
+        ):
             raise RuntimeError("Recovered client identity changed")
-        self.log.info("PK64 actual crash reopen and RPC witnesses PASS", container=name, container_id=initial_id, recovered_head=recovered,
-                      witnesses=witnesses, partial_history_refusal=outside["error"],
-                      limits="two external-address membership/receipt witnesses only, not full-history independent oracle or power-loss proof")
+        self.log.info(
+            "PK64 actual crash reopen and RPC witnesses PASS",
+            container=name,
+            container_id=initial_id,
+            recovered_head=recovered,
+            witnesses=witnesses,
+            partial_history_refusal=outside["error"],
+            limits="two external-address membership/receipt witnesses only, not full-history independent oracle or power-loss proof",
+        )
 
     # Scenario Execution
     def execute_scenario(
@@ -2181,17 +2287,23 @@ class Executor:
             if os.environ.get("EXPB_PK64_FINAL_SSE_FLUSH") == "1":
                 deadline = time.monotonic() + 5
                 while True:
-                    response = requests.get(payload_server_url + "/flush-client-metric", timeout=2)
+                    response = requests.get(
+                        payload_server_url + "/flush-client-metric", timeout=2
+                    )
                     response.raise_for_status()
                     final_metric = response.json()
                     if final_metric.get("processing_ms") is not None:
                         self.log.info("PK64 final SSE metric flushed", **final_metric)
                         break
                     if time.monotonic() >= deadline:
-                        raise RuntimeError("Final SSE processing metric unavailable; refusing partial timing data")
+                        raise RuntimeError(
+                            "Final SSE processing metric unavailable; refusing partial timing data"
+                        )
                     time.sleep(0.1)
             if os.environ.get("EXPB_PK64_CRASH_REOPEN") == "1":
-                self._pk64_crash_reopen(execution_client_container, execution_client_rpc_url)
+                self._pk64_crash_reopen(
+                    execution_client_container, execution_client_rpc_url
+                )
             self._log_system_diagnostics("System state after benchmark")
             self.log.info(
                 "Payloads execution completed",
