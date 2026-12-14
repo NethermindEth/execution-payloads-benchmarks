@@ -247,6 +247,45 @@ def test_client_readiness_fails_when_snapshot_replay_never_reaches_the_target(he
     assert post.call_count == 2
 
 
+@pytest.mark.parametrize("status", ["exited", "dead"])
+def test_client_readiness_fails_fast_when_the_client_container_exits(status):
+    executor = make_readiness_executor(attempts=1830)
+    container = Mock(status=status, attrs={"State": {"ExitCode": 104}})
+
+    with (
+        patch(
+            "expb.payloads.executor.executor.requests.post",
+            side_effect=requests.exceptions.ConnectionError(),
+        ) as post,
+        patch("expb.payloads.executor.executor.time.sleep") as sleep,
+        pytest.raises(Exception, match="Client container exited with code 104"),
+    ):
+        executor.wait_for_client_json_rpc("http://client:8545", container)
+
+    post.assert_called_once()
+    sleep.assert_not_called()
+    container.reload.assert_called_once()
+
+
+def test_client_readiness_keeps_polling_a_running_client_container():
+    executor = make_readiness_executor()
+    container = Mock(status="running")
+    response = Mock(ok=True)
+    response.json.return_value = {"result": "0x64"}
+
+    with (
+        patch(
+            "expb.payloads.executor.executor.requests.post",
+            side_effect=[requests.exceptions.ConnectionError(), response],
+        ) as post,
+        patch("expb.payloads.executor.executor.time.sleep"),
+    ):
+        executor.wait_for_client_json_rpc("http://client:8545", container)
+
+    assert post.call_count == 2
+    container.reload.assert_called_once()
+
+
 def make_readiness_executor(
     startup_block: int | None = 100, attempts: int = 2
 ) -> Executor:

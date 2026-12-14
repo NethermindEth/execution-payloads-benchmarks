@@ -956,6 +956,7 @@ class Executor:
     def wait_for_client_json_rpc(
         self,
         execution_client_rpc_url: str,
+        execution_client_container: Container | None = None,
     ) -> None:
         headers = {"Content-Type": "application/json"}
         payload = {
@@ -1032,6 +1033,16 @@ class Executor:
             else:
                 self.log.debug("Client json rpc not ready", attempt=attempt)
             previous_head = latest_block
+            if execution_client_container is not None:
+                # A client that exits during startup (e.g. on low disk space) would otherwise
+                # be polled for the whole attempt budget, which can take hours.
+                execution_client_container.reload()
+                if execution_client_container.status in ("exited", "dead"):
+                    exit_code = execution_client_container.attrs["State"]["ExitCode"]
+                    raise Exception(
+                        f"Client container exited with code {exit_code} before its json rpc "
+                        f"was ready (required startup block: {required_block})"
+                    )
             if attempt < max_attempts:
                 time.sleep(1)
         if rpc_available:
@@ -2014,6 +2025,7 @@ class Executor:
             try:
                 self.wait_for_client_json_rpc(
                     execution_client_rpc_url=execution_client_rpc_url,
+                    execution_client_container=execution_client_container,
                 )
             except Exception as e:
                 self.log.error("Failed to wait for client json rpc", error=e)
