@@ -1038,7 +1038,8 @@ class Executor:
                 # be polled for the whole attempt budget, which can take hours.
                 execution_client_container.reload()
                 if execution_client_container.status in ("exited", "dead"):
-                    exit_code = execution_client_container.attrs["State"]["ExitCode"]
+                    attrs = execution_client_container.attrs
+                    exit_code = attrs["State"]["ExitCode"] if attrs is not None else None
                     raise Exception(
                         f"Client container exited with code {exit_code} before its json rpc "
                         f"was ready (required startup block: {required_block})"
