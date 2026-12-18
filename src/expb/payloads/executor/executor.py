@@ -123,6 +123,7 @@ class Executor:
         self._dotnet_trace_process: subprocess.Popen | None = None
         self._dotnet_trace_diag_dir: Path | None = None
         self._dotnet_root_cache: str | None = None
+        self._p2p_first_fed_block: int | None = None
         self._perf_process: subprocess.Popen | None = None
         self._perf_dir: Path | None = None
         self._perf_host_pid: int | None = None
@@ -983,7 +984,13 @@ class Executor:
             "id": 1,
         }
         max_attempts = self.config.startup_wait + self.config.json_rpc_wait_max_retries
-        wait_for_head = self.config.startup_block is not None or self.config.startup_wait_for_head
+        # The feeder checks the node head once, when it peers. A Nethermind snapshot replays the
+        # blocks above its persisted state on startup, so its head must settle first.
+        wait_for_head = (
+            self.config.startup_block is not None
+            or self.config.startup_wait_for_head
+            or self.config.uses_p2p
+        )
         parent_number = self.first_payload_parent_number() if wait_for_head else None
         required_block = max(
             (block for block in (self.config.startup_block, parent_number) if block is not None),
@@ -1441,21 +1448,24 @@ class Executor:
         container = self.config.docker_client.containers.run(**run_kwargs)
         p2p_feeder_url = self.config.get_p2p_feeder_url(container, containers_network)
         self.log.info("Waiting for the client to peer with the p2p feeder")
-        self.wait_for_p2p_feeder(p2p_feeder_url)
+        status = self.wait_for_p2p_feeder(p2p_feeder_url)
+        next_block = status.get("next_block")
+        self._p2p_first_fed_block = int(next_block) if next_block is not None else None
         return p2p_feeder_url
 
-    def wait_for_p2p_feeder(self, p2p_feeder_url: str) -> None:
+    def wait_for_p2p_feeder(self, p2p_feeder_url: str) -> dict:
         max_attempts = self.config.startup_wait + self.config.json_rpc_wait_max_retries
         for attempt in range(1, max_attempts + 1):
             try:
                 response = requests.get(f"{p2p_feeder_url}/ready", timeout=5)
                 if response.ok:
+                    status = response.json()
                     self.log.info(
                         "Client peered with the p2p feeder",
                         attempts=attempt,
-                        status=response.json(),
+                        status=status,
                     )
-                    return
+                    return status
                 if response.status_code == 500:
                     try:
                         detail = response.json().get("error", response.text)
@@ -1705,13 +1715,15 @@ class Executor:
         print_table: bool,
     ) -> None:
         metrics = collector.metrics()
+        first_measured_block = None
+        if self.config.uses_p2p and self._p2p_first_fed_block is not None:
+            # Blocks below the first fed one are the snapshot replaying itself on startup.
+            metrics = [m for m in metrics if m.number >= self._p2p_first_fed_block]
+            first_measured_block = self._p2p_first_fed_block + (
+                self.config.k6_payloads_warmup or 0
+            )
         if not metrics:
             return
-        first_measured_block = None
-        if self.config.uses_p2p:
-            head = self.first_payload_parent_number()
-            if head is not None:
-                first_measured_block = head + 1 + (self.config.k6_payloads_warmup or 0)
         output_file = self.config.outputs_dir / "client-block-metrics.jsonl"
         write_client_block_metrics(metrics, output_file, first_measured_block)
         self.log.info(

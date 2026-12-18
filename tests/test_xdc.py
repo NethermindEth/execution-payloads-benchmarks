@@ -1,6 +1,6 @@
 import json
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import rlp
@@ -199,6 +199,40 @@ def test_p2p_startup_head_is_the_first_block_of_the_file(
     assert executor.first_payload_parent_number() == 100
 
 
+
+def json_response(body: dict) -> Mock:
+    response = Mock(ok=True)
+    response.json.return_value = body
+    return response
+
+
+def test_p2p_readiness_waits_for_a_settled_head_without_startup_options(
+    xdc_executor_config: ExecutorConfig,
+) -> None:
+    executor = Executor(config=xdc_executor_config, logger=Mock())
+    heads = [60, 99, 101, 104, 104]
+    responses = [json_response({"result": hex(head)}) for head in heads]
+
+    with (
+        patch("expb.payloads.executor.executor.requests.post", side_effect=responses) as post,
+        patch("expb.payloads.executor.executor.time.sleep"),
+    ):
+        executor.wait_for_client_json_rpc("http://client:8545")
+
+    assert post.call_count == len(heads)
+
+
+def test_p2p_feeder_readiness_records_the_first_fed_block(
+    xdc_executor_config: ExecutorConfig,
+) -> None:
+    executor = Executor(config=xdc_executor_config, logger=Mock())
+    ready = json_response({"connected": True, "next_block": 102})
+
+    with patch("expb.payloads.executor.executor.requests.get", return_value=ready):
+        status = executor.wait_for_p2p_feeder("http://feeder:8080")
+
+    assert status["next_block"] == 102
+
 NETHERMIND_SLOW_BLOCK_LINE = (
     "18 Dec 10:00:00 | "
     + json.dumps(
@@ -238,6 +272,21 @@ def test_nethermind_slow_block_line_is_parsed() -> None:
     assert metric.timing["execution_ms"] == 3.25
     assert parse_nethermind_slow_block("18 Dec | Processed 109000001 | 4.5 ms") is None
 
+
+
+def test_collector_strips_console_colours_inside_the_slow_block_json() -> None:
+    coloured = (
+        "\x1b[93m\x1b[37m18 Dec 16:41:00\x1b[93m | "
+        + NETHERMIND_SLOW_BLOCK_LINE.split(" | ", 1)[1]
+        .replace('"number":109000001', '"number":\x1b[93m109000001\x1b[37m')
+        .replace('"hash":"0xabc"', '"hash":"\x1b[37m0xabc\x1b[93m"')
+    )
+    collector = ClientBlockMetricsCollector(Client.NETHERMIND)
+
+    collector.add_line(coloured)
+
+    [metric] = collector.metrics()
+    assert (metric.number, metric.processing_ms) == (109000001, 4.5)
 
 def test_xdposchain_chain_segment_line_is_parsed() -> None:
     metric = parse_xdposchain_chain_segment(XDPOSCHAIN_SEGMENT_LINE)
@@ -368,3 +417,20 @@ def test_send_blocks_command_stops_at_the_target_head() -> None:
     assert "-stop-at=109000000" in command
     assert "-advertise-ip=172.17.0.1" in command
     assert "-p2p-port=30304" in command
+
+
+def test_client_block_metrics_skip_snapshot_replay_and_mark_warmup(
+    xdc_executor_config: ExecutorConfig,
+) -> None:
+    executor = Executor(config=xdc_executor_config, logger=Mock())
+    executor._p2p_first_fed_block = 102
+    collector = ClientBlockMetricsCollector(Client.XDPOSCHAIN)
+    for number in range(99, 110):
+        collector.add_line(XDPOSCHAIN_SEGMENT_LINE.replace("109,000,002", str(number)))
+
+    executor._save_client_block_metrics(collector, print_table=False)
+
+    output = xdc_executor_config.outputs_dir / "client-block-metrics.jsonl"
+    records = [json.loads(line) for line in output.read_text().splitlines()]
+    assert [r["number"] for r in records] == list(range(102, 110))
+    assert [r["number"] for r in records if r["warmup"]] == list(range(102, 107))
