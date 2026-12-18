@@ -26,6 +26,7 @@ def executor(tmp_path: Path) -> Executor:
             startup_wait_for_head=False,
             startup_wait=0,
             json_rpc_wait_max_retries=6,
+            uses_p2p=False,
         ),
         logger=Mock(),
     )

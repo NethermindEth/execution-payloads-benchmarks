@@ -50,6 +50,15 @@ class Fork(Enum):
         return [fork.value.name for fork in cls]
 
 
+class BlockTransport(Enum):
+    """How a benchmark hands blocks to the client under test."""
+
+    ENGINE_API = "engine_api"
+    # Networks without an Engine API: blocks are pushed by the p2p feeder sidecar as devp2p
+    # NewBlock messages, from a blocks file written by `expb generate-blocks`.
+    P2P = "p2p"
+
+
 class NetworkConfig:
     def __init__(
         self,
@@ -57,11 +66,19 @@ class NetworkConfig:
         forks_timestamps: dict[Fork, int],
         genesis_time: int,
         seconds_per_slot: int = 12,
+        chain_id: int = 1,
+        block_transport: BlockTransport = BlockTransport.ENGINE_API,
     ):
         self.name = name
         self.forks_timestamps = forks_timestamps
         self.genesis_time = genesis_time
         self.seconds_per_slot = seconds_per_slot
+        self.chain_id = chain_id
+        self.block_transport = block_transport
+
+    @property
+    def uses_p2p(self) -> bool:
+        return self.block_transport == BlockTransport.P2P
 
     def slot_from_timestamp(self, timestamp: int) -> int:
         return (timestamp - self.genesis_time) // self.seconds_per_slot
@@ -95,6 +112,15 @@ class Network(Enum):
         },
         genesis_time=1606824023,
         seconds_per_slot=12,
+        chain_id=1,
+    )
+    XDC = NetworkConfig(
+        name="xdc",
+        forks_timestamps={},
+        genesis_time=0,
+        seconds_per_slot=2,
+        chain_id=50,
+        block_transport=BlockTransport.P2P,
     )
 
     @classmethod

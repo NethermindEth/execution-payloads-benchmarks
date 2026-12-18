@@ -35,9 +35,7 @@ class NethermindConfig(ClientConfig):
                 # Required for SSE data feed (/data/events)
                 "--HealthChecks.Enabled=true",
                 "--Init.LogRules=Consensus.Processing.ProcessingStats:Debug",
-                # Disable peering
                 "--Init.DiscoveryEnabled=false",
-                "--Network.MaxActivePeers=0",
             ],
             prometheus_metrics_path="/metrics",
             # Only the processing statistics: without the filter Nethermind also builds the
@@ -50,6 +48,7 @@ class NethermindConfig(ClientConfig):
             # (EXPB_CLIENT_ENV) when an experiment genuinely needs them.
             default_env={},
             entrypoint="/nethermind/nethermind",
+            networks=(Network.MAINNET, Network.XDC),
         )
 
     def get_command(
@@ -66,6 +65,21 @@ class NethermindConfig(ClientConfig):
                 [
                     "--config=mainnet",
                     "--Init.BaseDbPath=mainnet",
+                    "--Network.MaxActivePeers=0",
+                ]
+            )
+        elif network == Network.XDC:
+            command.extend(
+                [
+                    "--config=xdc",
+                    "--Init.BaseDbPath=xdc",
+                    # Only the p2p feeder, added at runtime with admin_addPeer, may connect, and
+                    # the node must not start syncing from it: blocks arrive as NewBlock gossip.
+                    "--Network.OnlyStaticPeers=true",
+                    "--Network.MaxActivePeers=1",
+                    "--Sync.SynchronizationEnabled=false",
+                    # One "Slow block" JSON line per block: the per-block timing of XDC runs.
+                    "--Blocks.SlowBlockThresholdMs=0",
                 ]
             )
         return self.default_command + command + extra_flags
