@@ -53,9 +53,8 @@ class XdposchainConfig(ClientConfig):
                 [
                     f"--networkid={network.value.chain_id}",
                     "--syncmode=full",
-                    # The official mainnet nodes run archive; XDPoSChain#268 reports full sync
-                    # failing without it.
-                    "--gcmode=archive",
+                    # As deployed nodes run: archive would flush every trie to disk on each block.
+                    "--gcmode=full",
                 ]
             )
         return self.default_command + command + extra_flags
