@@ -41,6 +41,14 @@ client sends the execution client — across all forks through Osaka. Both endpo
 requested range (an archive node is required for older ranges). This produces `payloads.jsonl` and
 `fcus.jsonl`, consumed by scenario execution and by `send-payloads`.
 
+### XDC (no Engine API)
+
+On `network: xdc`, blocks reach the client over devp2p from a feeder sidecar instead of through
+the Engine API. The supported clients are Nethermind and XDPoSChain. Build the feeder image with
+`docker build -t expb-p2p-feeder:latest p2p-feeder`, write a blocks file with
+`expb generate-blocks`, and align snapshot heads with `expb send-blocks`. See
+[XDC (p2p networks)](docs/USAGE.md#xdc-p2p-networks).
+
 ### Scenarios Execution
 
 #### Single Scenario
@@ -80,6 +88,8 @@ After the execution of an scenario the outputs will be stored inside the specifi
   * Grafana K6 process logs: `k6.log`.
   * Grafana Alloy generated configuration: `config.alloy`.
   * Execution client logs: `<client_type>.log`.
+  * Client-reported per-block processing times, when the client logs them: `client-block-metrics.jsonl`.
+  * P2P feeder logs, on p2p networks (xdc): `p2p-feeder.log`.
   * Execution client additional docker volumes directory for any additional volume thats requires it: `volumes`.
     * If no source directory/file is specified then a `<volume-name>` directory will be created.
   * Execution client additional commands outputs directory if required: `commands`

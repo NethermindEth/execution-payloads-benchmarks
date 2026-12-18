@@ -16,6 +16,8 @@ images:
   k6: grafana/k6:2.1.0
   alloy: grafana/alloy:v1.13.2
   payload_server: python:3.12-slim
+  # Sidecar for p2p networks (xdc); build it with `docker build -t expb-p2p-feeder:latest p2p-feeder`
+  p2p_feeder: expb-p2p-feeder:latest
 
 # Paths for the payloads jsonl file, work directory, and outputs directory
 paths:
@@ -137,3 +139,15 @@ scenarios:
     # Each command will be executed in a separate thread which can affect main process performance when too many commands are executed
     extra_commands:
       - ./extra_command1
+
+  # XDC has no Engine API: blocks are pushed over devp2p by the p2p feeder sidecar.
+  xdc-example:
+    # nethermind or xdposchain
+    client: xdposchain
+    network: xdc
+    # Blocks file from `expb generate-blocks`; its first block must be the snapshot head. No fcus, no skip.
+    payloads: ./blocks/xdc.jsonl
+    # XDPoSChain: the datadir that contains XDC/chaindata
+    snapshot_source: ./snapshots/xdposchain
+    warmup: 100
+    amount: 1000
