@@ -1722,6 +1722,11 @@ class Executor:
             first_measured_block = self._p2p_first_fed_block + (
                 self.config.k6_payloads_warmup or 0
             )
+            # XDPoSChain only logs gas as MGas with three decimals; the blocks file is exact.
+            fed_blocks = self._read_blocks_file_totals()
+            for metric in metrics:
+                if metric.number in fed_blocks:
+                    metric.gas_used, metric.tx_count = fed_blocks[metric.number]
         if not metrics:
             return
         output_file = self.config.outputs_dir / "client-block-metrics.jsonl"
@@ -1738,6 +1743,20 @@ class Executor:
                 if first_measured_block is None or metric.number >= first_measured_block
             ]
             self._print_client_block_metrics_table(measured)
+
+    def _read_blocks_file_totals(self) -> dict[int, tuple[int, int]]:
+        totals: dict[int, tuple[int, int]] = {}
+        with self.config.payloads_file.open(encoding="utf-8") as blocks:
+            for line in blocks:
+                if not line.strip():
+                    continue
+                record = json.loads(line)
+                if "gasUsed" in record and "txCount" in record:
+                    totals[int(record["number"])] = (
+                        int(record["gasUsed"]),
+                        int(record["txCount"]),
+                    )
+        return totals
 
     def _print_client_block_metrics_table(self, metrics: list[ClientBlockMetric]) -> None:
         separator = "+-------------+------------+-----------------+"

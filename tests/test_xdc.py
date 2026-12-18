@@ -121,6 +121,7 @@ def test_xdposchain_command_runs_the_mainnet_binary_isolated() -> None:
         f"--ws-port={CLIENT_RPC_WS_PORT}",
         f"--metrics-port={CLIENT_METRICS_PORT}",
         "--syncmode=full",
+        "--gcmode=full",
     ):
         assert flag in command
     assert command[-1] == "--verbosity=4"
@@ -434,3 +435,28 @@ def test_client_block_metrics_skip_snapshot_replay_and_mark_warmup(
     records = [json.loads(line) for line in output.read_text().splitlines()]
     assert [r["number"] for r in records] == list(range(102, 110))
     assert [r["number"] for r in records if r["warmup"]] == list(range(102, 107))
+
+
+def test_client_block_metrics_take_exact_gas_from_the_blocks_file(
+    xdc_executor_config: ExecutorConfig,
+) -> None:
+    xdc_executor_config.payloads_file.write_text(
+        "".join(
+            json.dumps({"number": n, "hash": "0x00", "gasUsed": 1_234_567 + n, "txCount": n % 7})
+            + "\n"
+            for n in range(100, 104)
+        )
+    )
+    executor = Executor(config=xdc_executor_config, logger=Mock())
+    executor._p2p_first_fed_block = 101
+    collector = ClientBlockMetricsCollector(Client.XDPOSCHAIN)
+    for number in (101, 102, 103):
+        collector.add_line(XDPOSCHAIN_SEGMENT_LINE.replace("109,000,002", str(number)))
+
+    executor._save_client_block_metrics(collector, print_table=False)
+
+    output = xdc_executor_config.outputs_dir / "client-block-metrics.jsonl"
+    records = [json.loads(line) for line in output.read_text().splitlines()]
+    assert [(r["gas_used"], r["tx_count"]) for r in records] == [
+        (1_234_567 + n, n % 7) for n in (101, 102, 103)
+    ]
