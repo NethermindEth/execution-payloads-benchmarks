@@ -20,6 +20,7 @@ from expb.configs.defaults import (
     DOCKER_CONTAINER_DEFAULT_UPLOAD_SPEED,
     K6_DEFAULT_IMAGE,
     OUTPUTS_DEFAULT_DIR,
+    P2P_FEEDER_DEFAULT_IMAGE,
     PAYLOAD_SERVER_DEFAULT_IMAGE,
     WORK_DEFAULT_DIR,
 )
@@ -64,15 +65,16 @@ class Scenario(BaseModel):
         description="Execution client.",
     )
     payloads_file: FilePath = Field(
-        description="Path to the payloads requests.",
+        description="Path to the payloads requests, or to the blocks file (generate-blocks) on p2p networks such as xdc.",
         alias="payloads",
     )
-    fcus_file: FilePath = Field(
-        description="Path to the forkchoice updated requests.",
+    fcus_file: FilePath | None = Field(
+        description="Path to the forkchoice updated requests. Required on Engine API networks, unused on p2p networks.",
         alias="fcus",
+        default=None,
     )
     network: Network = Field(
-        description="Ethereum network to use for the scenario.",
+        description="Network to use for the scenario.",
         default=Network.MAINNET,
     )
     client_image: str | None = Field(
@@ -87,7 +89,7 @@ class Scenario(BaseModel):
     )
     # Payloads configuration
     payloads_skip: int | None = Field(
-        description="Number of payloads to skip.",
+        description="Number of payloads to skip. Unsupported on p2p networks, where feeding starts after the snapshot head.",
         alias="skip",
         default=0,
         ge=0,
@@ -222,6 +224,23 @@ class Scenario(BaseModel):
             self.payloads_warmup_delay = self.payloads_delay
         return self
 
+    @model_validator(mode="after")
+    def validate_network_inputs(self):
+        if not self.client.value.supports_network(self.network):
+            raise ValueError(
+                f"Client {self.client.value.name} does not support network {self.network.value.name}"
+            )
+        if self.network.value.uses_p2p:
+            if self.payloads_skip:
+                raise ValueError(
+                    "skip is not supported on p2p networks: the feeder starts after the snapshot head"
+                )
+        elif self.fcus_file is None:
+            raise ValueError(
+                f"fcus is required on network {self.network.value.name}"
+            )
+        return self
+
 
 class ScenariosPaths(BaseModel):
     work: Path = Field(
@@ -260,7 +279,7 @@ class ScenariosResources(BaseModel):
         default=None,
     )
     infra_cpuset: str | None = Field(
-        description="CPU cores to pin infrastructure containers (K6, Alloy, payload server) to (e.g., '4-5'). Maps to Docker --cpuset-cpus.",
+        description="CPU cores to pin infrastructure containers (K6, Alloy, payload server, p2p feeder) to (e.g., '4-5'). Maps to Docker --cpuset-cpus.",
         default=None,
     )
     mem_swappiness: int | None = Field(
@@ -292,6 +311,10 @@ class ScenariosImages(BaseModel):
     payload_server: str = Field(
         description="Image to use for the payload server container.",
         default=PAYLOAD_SERVER_DEFAULT_IMAGE,
+    )
+    p2p_feeder: str = Field(
+        description="Image to use for the p2p feeder container (p2p networks such as xdc).",
+        default=P2P_FEEDER_DEFAULT_IMAGE,
     )
 
 

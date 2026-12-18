@@ -7,6 +7,8 @@ K6_DEFAULT_IMAGE = "grafana/k6:2.1.0"
 ALLOY_DEFAULT_IMAGE = "grafana/alloy:v1.13.2"
 ## Payload Server
 PAYLOAD_SERVER_DEFAULT_IMAGE = "python:3.12-slim"
+## P2P feeder, built from p2p-feeder/ (not published to a registry)
+P2P_FEEDER_DEFAULT_IMAGE = "expb-p2p-feeder:latest"
 
 # Directories
 ## Payloads

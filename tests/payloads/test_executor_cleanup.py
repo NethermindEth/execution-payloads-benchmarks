@@ -12,6 +12,7 @@ def test_cleanup_stops_rpc_consumers_before_client_and_preserves_metrics(tmp_pat
     )
     config.get_k6_container_name.return_value = "k6"
     config.get_payload_server_container_name.return_value = "payload-server"
+    config.get_p2p_feeder_container_name.return_value = "p2p-feeder"
     config.get_alloy_container_name.return_value = "alloy"
     config.get_execution_client_container_name.return_value = "nethermind"
     config.get_execution_client_name.return_value = "nethermind"
@@ -52,6 +53,7 @@ def test_cleanup_stops_rpc_consumers_before_client_and_preserves_metrics(tmp_pat
         "perf",
         "k6",
         "payload-server",
+        "p2p-feeder",
         "alloy",
         "eventpipe",
         "nethermind",
@@ -60,4 +62,5 @@ def test_cleanup_stops_rpc_consumers_before_client_and_preserves_metrics(tmp_pat
     assert teardown_calls[0].kwargs["log_file"] == tmp_path / "k6.log"
     assert teardown_calls[0].kwargs["line_callback"] is not None
     assert teardown_calls[1].kwargs["log_file"] == tmp_path / "payload-server.log"
+    assert teardown_calls[2].kwargs["log_file"] == tmp_path / "p2p-feeder.log"
     print_table.assert_called_once_with([(7, "123", "45.6")])

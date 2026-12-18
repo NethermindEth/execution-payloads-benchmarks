@@ -40,6 +40,11 @@ def generate_payloads(
     Generate execution payloads requests for a given block range.
     """
     logger = setup_logging(log_level)
+    if network.value.uses_p2p:
+        raise typer.BadParameter(
+            f"{network.value.name} has no Engine API; use generate-blocks",
+            param_hint="--network",
+        )
 
     logger.info(
         "Creating output directory",

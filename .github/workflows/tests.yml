@@ -26,6 +26,26 @@ jobs:
       - name: Run tests
         run: uv run pytest -v
 
+  p2p-feeder:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: p2p-feeder
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: p2p-feeder/go.mod
+          cache-dependency-path: p2p-feeder/go.sum
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Run tests
+        run: go test -race ./...
+
   ruff:
     runs-on: ubuntu-latest
     steps:
