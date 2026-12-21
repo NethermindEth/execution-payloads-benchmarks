@@ -190,8 +190,11 @@ Write the blocks file that p2p networks (`xdc`) replay over devp2p, from real bl
 
 Each line holds one block's number, hash, total difficulty, gas used, transaction count and its
 exact RLP. The file starts with the parent of `--start-block`, the head the snapshot must be at.
-Raw blocks come from `debug_getRawBlock` (Nethermind) or `debug_getBlockRlp` (XDPoSChain), and each
-header is checked against the block hash the RPC reports.
+Raw blocks come from `debug_getRawBlock` (Nethermind) or `debug_getBlockRlp` (XDPoSChain). Public
+RPCs serve neither, so on them each block is rebuilt from `eth_getBlockByNumber` with full
+transactions, and every transaction is checked against its hash. In both cases each header is
+checked against the block hash the RPC reports. Use `--request-delay` on rate-limited RPCs, for
+example `--threads 1 --request-delay 0.1` on `https://rpc.xinfin.network`.
 
 **Usage**:
 
@@ -201,11 +204,12 @@ expb generate-blocks [OPTIONS]
 
 **Options**:
 
-* `--rpc-url TEXT`: RPC URL of a synced node exposing debug_getRawBlock or debug_getBlockRlp  [required]
+* `--rpc-url TEXT`: RPC URL of a synced node; without debug_getRawBlock or debug_getBlockRlp, blocks are rebuilt from eth_getBlockByNumber  [required]
 * `--start-block INTEGER`: First block to feed; the file also holds its parent, the starting head  [required]
 * `--end-block INTEGER`: Last block to feed  [required]
 * `--output-file PATH`: Blocks file to write  [default: blocks/blocks.jsonl]
 * `--threads INTEGER`: Parallel RPC requests  [default: 10]
+* `--request-delay FLOAT`: Minimum seconds between RPC requests, for rate-limited RPCs  [default: 0.0]
 * `--log-level TEXT`: Log level (e.g., DEBUG, INFO, WARNING)  [default: INFO]
 * `--help`: Show this message and exit.
 

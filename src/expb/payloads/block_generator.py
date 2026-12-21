@@ -1,5 +1,6 @@
 import json
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -15,13 +16,85 @@ class RPCError(Exception):
     pass
 
 
+REBUILD_METHOD = "rebuild"
+RETRIES = 5
+
+
+def _bytes(value: str | None) -> bytes:
+    return bytes.fromhex(value[2:]) if value else b""
+
+
+def _int(value: str) -> int:
+    return int(value, 16)
+
+
+def encode_transaction(tx: dict) -> bytes:
+    to = _bytes(tx.get("to"))
+    tx_type = _int(tx.get("type", "0x0"))
+    if tx_type == 0:
+        return rlp.encode([
+            _int(tx["nonce"]), _int(tx["gasPrice"]), _int(tx["gas"]), to, _int(tx["value"]),
+            _bytes(tx["input"]), _int(tx["v"]), _int(tx["r"]), _int(tx["s"]),
+        ])
+    access_list = [
+        [_bytes(entry["address"]), [_bytes(key) for key in entry["storageKeys"]]]
+        for entry in tx.get("accessList", [])
+    ]
+    signature = [_int(tx.get("yParity", tx["v"])), _int(tx["r"]), _int(tx["s"])]
+    if tx_type == 1:
+        fields = [
+            _int(tx["chainId"]), _int(tx["nonce"]), _int(tx["gasPrice"]), _int(tx["gas"]), to,
+            _int(tx["value"]), _bytes(tx["input"]), access_list,
+        ]
+    elif tx_type == 2:
+        fields = [
+            _int(tx["chainId"]), _int(tx["nonce"]), _int(tx["maxPriorityFeePerGas"]),
+            _int(tx["maxFeePerGas"]), _int(tx["gas"]), to, _int(tx["value"]),
+            _bytes(tx["input"]), access_list,
+        ]
+    else:
+        raise RPCError(f"Cannot rebuild transaction {tx['hash']} of type {tx_type}")
+    return bytes([tx_type]) + rlp.encode(fields + signature)
+
+
+def rebuild_raw_block(block: dict) -> bytes:
+    """Rebuilds an XDC block's RLP from ``eth_getBlockByNumber`` with full transactions, for RPCs
+    that serve no raw blocks. Every transaction is checked against its hash here and the header
+    against the block hash by the caller, so a field the JSON drops cannot go unnoticed.
+    """
+    if block.get("uncles"):
+        raise RPCError(f"Block {_int(block['number'])} has uncles, which cannot be rebuilt")
+    header = [
+        _bytes(block["parentHash"]), _bytes(block["sha3Uncles"]), _bytes(block["miner"]),
+        _bytes(block["stateRoot"]), _bytes(block["transactionsRoot"]),
+        _bytes(block["receiptsRoot"]), _bytes(block["logsBloom"]), _int(block["difficulty"]),
+        _int(block["number"]), _int(block["gasLimit"]), _int(block["gasUsed"]),
+        _int(block["timestamp"]), _bytes(block["extraData"]), _bytes(block["mixHash"]),
+        _bytes(block["nonce"]), _bytes(block["validators"]), _bytes(block["validator"]),
+        _bytes(block["penalties"]),
+    ]
+    if "baseFeePerGas" in block:
+        header.append(_int(block["baseFeePerGas"]))
+    transactions = []
+    for tx in block["transactions"]:
+        encoded = encode_transaction(tx)
+        tx_hash = "0x" + keccak(encoded).hex()
+        if tx_hash != tx["hash"].lower():
+            raise RPCError(
+                f"Transaction {tx['hash']} of block {_int(block['number'])} rebuilds to {tx_hash}"
+            )
+        # Typed transactions sit in the block body as byte strings, legacy ones as lists.
+        transactions.append(encoded if encoded[0] <= 0x7F else rlp.decode(encoded))
+    return rlp.encode([header, transactions, []])
+
+
 class BlockGenerator:
     """Writes the blocks file the p2p feeder replays: one JSON line per block, from the head the
     snapshot must be at (``start_block - 1``) to ``end_block``, with the block's exact RLP as the
     source node stores it.
 
-    Raw blocks come from ``debug_getRawBlock`` (Nethermind) or, failing that,
-    ``debug_getBlockRlp`` (XDPoSChain).
+    Raw blocks come from ``debug_getRawBlock`` (Nethermind) or ``debug_getBlockRlp`` (XDPoSChain).
+    If the RPC serves neither, as public ones do, blocks are rebuilt from ``eth_getBlockByNumber``.
     """
 
     def __init__(
@@ -31,6 +104,7 @@ class BlockGenerator:
         end_block: int,
         output_file: Path,
         threads: int = 10,
+        request_delay: float = 0.0,
         logger=Logger(),
     ):
         if start_block < 1:
@@ -42,7 +116,10 @@ class BlockGenerator:
         self.end_block = end_block
         self.output_file = output_file
         self.threads = threads
+        self.request_delay = request_delay
         self.log = logger
+        self._next_request_at = 0.0
+        self._throttle_lock = threading.Lock()
         self._local = threading.local()
         self._raw_block_method: str | None = None
         self._raw_block_method_lock = threading.Lock()
@@ -54,14 +131,33 @@ class BlockGenerator:
             self._local.session = session
         return session
 
+    def _throttle(self) -> None:
+        if self.request_delay <= 0:
+            return
+        with self._throttle_lock:
+            now = time.monotonic()
+            wait = self._next_request_at - now
+            self._next_request_at = max(now, self._next_request_at) + self.request_delay
+        if wait > 0:
+            time.sleep(wait)
+
+    def _post(self, payload: dict) -> dict:
+        for attempt in range(1, RETRIES + 1):
+            self._throttle()
+            try:
+                response = self._session().post(self.rpc_url, json=payload, timeout=60)
+                response.raise_for_status()
+                return response.json()
+            except (requests.RequestException, ValueError) as e:
+                if attempt == RETRIES:
+                    raise
+                backoff = 2**attempt
+                self.log.warning("RPC request failed, retrying", error=str(e), backoff_s=backoff)
+                time.sleep(backoff)
+        raise AssertionError("unreachable")
+
     def rpc(self, method: str, params: list[Any]) -> Any:
-        response = self._session().post(
-            self.rpc_url,
-            json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
-            timeout=60,
-        )
-        response.raise_for_status()
-        body = response.json()
+        body = self._post({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
         if "error" in body:
             raise RPCError(f"{method}: {body['error']}")
         return body.get("result")
@@ -71,38 +167,37 @@ class BlockGenerator:
             return self.rpc(method, [hex(number)])
         return self.rpc(method, [number])
 
-    def fetch_raw_block(self, number: int) -> bytes:
+    def _detect_raw_block_method(self, number: int) -> str:
         with self._raw_block_method_lock:
-            method = self._raw_block_method
-        if method is None:
+            if self._raw_block_method is not None:
+                return self._raw_block_method
             for candidate in ("debug_getRawBlock", "debug_getBlockRlp"):
                 try:
-                    raw = self._raw_block_by_method(candidate, number)
+                    self._raw_block_by_method(candidate, number)
                 except RPCError as e:
                     self.log.debug("Raw block method unavailable", method=candidate, error=str(e))
                     continue
-                with self._raw_block_method_lock:
-                    self._raw_block_method = candidate
-                self.log.info("Using raw block method", method=candidate)
+                self._raw_block_method = candidate
                 break
             else:
-                raise RPCError(
-                    "The RPC serves neither debug_getRawBlock nor debug_getBlockRlp; "
-                    "enable the debug namespace"
-                )
-        else:
-            raw = self._raw_block_by_method(method, number)
-        if not isinstance(raw, str) or not raw:
-            raise RPCError(f"No raw block returned for block {number}")
-        return bytes.fromhex(raw.removeprefix("0x"))
+                self._raw_block_method = REBUILD_METHOD
+            self.log.info("Using raw block method", method=self._raw_block_method)
+            return self._raw_block_method
 
     def fetch_block(self, number: int) -> dict:
-        block = self.rpc("eth_getBlockByNumber", [hex(number), False])
+        method = self._detect_raw_block_method(number)
+        block = self.rpc("eth_getBlockByNumber", [hex(number), method == REBUILD_METHOD])
         if block is None:
             raise RPCError(f"Block {number} not found")
         if block.get("totalDifficulty") is None:
             raise RPCError(f"Block {number} has no totalDifficulty")
-        raw = self.fetch_raw_block(number)
+        if method == REBUILD_METHOD:
+            raw = rebuild_raw_block(block)
+        else:
+            raw_hex = self._raw_block_by_method(method, number)
+            if not isinstance(raw_hex, str) or not raw_hex:
+                raise RPCError(f"No raw block returned for block {number}")
+            raw = bytes.fromhex(raw_hex.removeprefix("0x"))
         block_hash = block["hash"]
         header_hash = "0x" + keccak(rlp.encode(rlp.decode(raw)[0])).hex()
         if header_hash != block_hash.lower():

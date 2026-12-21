@@ -9,7 +9,8 @@ from eth_utils import keccak
 from expb.clients import CLIENT_METRICS_PORT, CLIENT_RPC_WS_PORT, Client
 from expb.configs.networks import BlockTransport, Network
 from expb.configs.scenarios import Scenario, ScenariosPaths
-from expb.payloads.block_generator import BlockGenerator, RPCError
+from expb.payloads import block_generator as block_generator_module
+from expb.payloads.block_generator import BlockGenerator, RPCError, rebuild_raw_block
 from expb.payloads.executor import executor_config as executor_config_module
 from expb.payloads.executor.client_block_metrics import (
     ClientBlockMetricsCollector,
@@ -401,6 +402,108 @@ def test_block_generator_rejects_blocks_that_do_not_match_their_hash(
     with pytest.raises(RPCError, match="Raw block 11 hashes to"):
         generator.generate()
     assert not (tmp_path / "blocks.jsonl").exists()
+
+
+XDC_BLOCK_FIXTURE = Path(__file__).parent / "fixtures" / "xdc_block_110520777.json"
+
+
+def load_xdc_block() -> dict:
+    return json.loads(XDC_BLOCK_FIXTURE.read_text())
+
+
+def test_rebuilt_xdc_block_matches_its_hash_with_legacy_and_dynamic_fee_transactions() -> None:
+    block = load_xdc_block()
+
+    raw = rebuild_raw_block(block)
+
+    header, transactions, uncles = rlp.decode(raw)
+    assert "0x" + keccak(rlp.encode(header)).hex() == block["hash"]
+    assert [tx["type"] for tx in block["transactions"]] == ["0x0", "0x2", "0x2"]
+    assert isinstance(transactions[0], list)
+    assert transactions[1][0] == 2
+    assert uncles == []
+
+
+def test_rebuild_rejects_a_transaction_that_does_not_match_its_hash() -> None:
+    block = load_xdc_block()
+    block["transactions"][1]["input"] = "0x"
+
+    with pytest.raises(RPCError, match="rebuilds to"):
+        rebuild_raw_block(block)
+
+
+def test_block_generator_rebuilds_blocks_when_the_rpc_serves_no_raw_blocks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    block = load_xdc_block()
+    number = int(block["number"], 16)
+    calls = []
+
+    def rpc_stub(method: str, params: list):
+        calls.append((method, params))
+        if method != "eth_getBlockByNumber":
+            raise RPCError(f"{method}: method not found")
+        assert params[1] is True
+        return {**block, "number": params[0]} if int(params[0], 16) == number else None
+
+    output = tmp_path / "blocks.jsonl"
+    generator = BlockGenerator(
+        rpc_url="http://node", start_block=number + 1, end_block=number + 1,
+        output_file=output, logger=Mock(),
+    )
+    monkeypatch.setattr(generator, "rpc", rpc_stub)
+
+    record = generator.fetch_block(number)
+
+    assert record["hash"] == block["hash"]
+    assert record["txCount"] == 3
+    assert record["rlp"] == "0x" + rebuild_raw_block(block).hex()
+    assert sum(method.startswith("debug_") for method, _ in calls) == 2
+    generator.fetch_block(number)
+    assert sum(method.startswith("debug_") for method, _ in calls) == 2
+
+
+def test_block_generator_spaces_requests_by_the_request_delay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = {"now": 100.0}
+    sleeps = []
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock["now"] += seconds
+
+    monkeypatch.setattr(block_generator_module.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(block_generator_module.time, "sleep", sleep)
+    generator = BlockGenerator(
+        rpc_url="http://node", start_block=1, end_block=1, output_file=Path("unused"),
+        request_delay=0.1, logger=Mock(),
+    )
+
+    for _ in range(3):
+        generator._throttle()
+
+    assert sleeps == pytest.approx([0.1, 0.1])
+
+
+def test_block_generator_retries_failed_requests(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(block_generator_module.time, "sleep", lambda _: None)
+    generator = BlockGenerator(
+        rpc_url="http://node", start_block=1, end_block=1, output_file=Path("unused"),
+        logger=Mock(),
+    )
+    session = Mock()
+    rate_limited = Mock()
+    rate_limited.raise_for_status.side_effect = (
+        block_generator_module.requests.HTTPError("429 Too Many Requests")
+    )
+    ok = Mock()
+    ok.json.return_value = {"jsonrpc": "2.0", "id": 1, "result": "0x10"}
+    session.post.side_effect = [rate_limited, ok]
+    monkeypatch.setattr(generator, "_session", lambda: session)
+
+    assert generator.rpc("eth_blockNumber", []) == "0x10"
+    assert session.post.call_count == 2
 
 
 def test_send_blocks_command_stops_at_the_target_head() -> None:

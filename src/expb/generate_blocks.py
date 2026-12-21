@@ -14,7 +14,8 @@ def generate_blocks(
     rpc_url: Annotated[
         str,
         typer.Option(
-            help="RPC URL of a synced node exposing debug_getRawBlock or debug_getBlockRlp"
+            help="RPC URL of a synced node; without debug_getRawBlock or debug_getBlockRlp, "
+            "blocks are rebuilt from eth_getBlockByNumber"
         ),
     ],
     start_block: Annotated[
@@ -25,6 +26,9 @@ def generate_blocks(
         "blocks/blocks.jsonl"
     ),
     threads: Annotated[int, typer.Option(help="Parallel RPC requests")] = 10,
+    request_delay: Annotated[
+        float, typer.Option(help="Minimum seconds between RPC requests, for rate-limited RPCs")
+    ] = 0.0,
     log_level: Annotated[
         str, typer.Option(help="Log level (e.g., DEBUG, INFO, WARNING)")
     ] = "INFO",
@@ -39,5 +43,6 @@ def generate_blocks(
         end_block=end_block,
         output_file=output_file,
         threads=threads,
+        request_delay=request_delay,
         logger=logger,
     ).generate()
