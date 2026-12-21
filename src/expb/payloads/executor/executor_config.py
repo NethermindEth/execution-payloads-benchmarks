@@ -34,6 +34,25 @@ from expb.payloads.executor.services.snapshots import SnapshotService
 EXECUTION_CLIENT_ALIAS = "execution-client"
 
 
+def client_security_opt(scenario_security_opt: list[str]) -> list[str]:
+    """
+    Security options of the execution client container.
+
+    Docker's default seccomp profile blocks the io_uring syscalls, so a client that
+    reads with io_uring silently falls back to synchronous I/O in the container.
+    EXPB_CLIENT_IO_URING=1 turns the seccomp filter off for the client container.
+    """
+    security_opt = list(scenario_security_opt)
+    if os.environ.get("EXPB_CLIENT_IO_URING", "0") != "1":
+        return security_opt
+    if any(opt.startswith("seccomp") for opt in security_opt):
+        raise ValueError(
+            "EXPB_CLIENT_IO_URING=1 conflicts with the scenario's own seccomp security_opt"
+        )
+    security_opt.append("seccomp=unconfined")
+    return security_opt
+
+
 # ExecutorConfig class is a collection of helper functions and configuration options for the Executor class
 class ExecutorConfig:
     def __init__(
@@ -73,7 +92,7 @@ class ExecutorConfig:
             scenario.extra_volumes
         )
         self.execution_client_extra_commands = scenario.extra_commands
-        self.execution_client_security_opt = scenario.security_opt
+        self.execution_client_security_opt = client_security_opt(scenario.security_opt)
         self.execution_client_cap_add = scenario.cap_add
 
         # Executor Additional Tooling config
