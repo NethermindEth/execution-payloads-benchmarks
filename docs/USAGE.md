@@ -111,6 +111,12 @@ warmup and measured payloads. It must be a nonnegative integer; for example,
 eleventh payload without changing the scenario file. `EXPB_WARMUP_OVERRIDE`
 continues to override the number of unmeasured warmup payloads.
 
+`EXPB_CLIENT_IO_URING=1` runs the execution client container with Docker's
+default seccomp profile plus the `io_uring_setup`, `io_uring_enter` and
+`io_uring_register` syscalls, which the default profile blocks. Use it to
+benchmark clients that read with io_uring. It cannot be combined with a
+`seccomp` entry in the scenario's `security_opt`.
+
 By default, the runner starts after a valid `eth_blockNumber` reply. It does not
 require a particular head number or read the first payload during startup.
 

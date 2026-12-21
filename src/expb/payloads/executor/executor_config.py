@@ -26,6 +26,7 @@ from expb.configs.scenarios import (
     ScenariosPaths,
     ScenariosResources,
 )
+from expb.payloads.executor.seccomp import client_security_opt
 from expb.payloads.executor.services.alloy import ALLOY_PYROSCOPE_PORT
 from expb.payloads.executor.services.payload_server import PAYLOAD_SERVER_PORT
 from expb.payloads.executor.services.snapshots import SnapshotService
@@ -73,7 +74,7 @@ class ExecutorConfig:
             scenario.extra_volumes
         )
         self.execution_client_extra_commands = scenario.extra_commands
-        self.execution_client_security_opt = scenario.security_opt
+        self.execution_client_security_opt = client_security_opt(scenario.security_opt)
         self.execution_client_cap_add = scenario.cap_add
 
         # Executor Additional Tooling config

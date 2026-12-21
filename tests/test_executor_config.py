@@ -231,3 +231,57 @@ def test_executor_mounts_snapshot_at_configured_path(
         snapshot_path.resolve()
     )
     assert all(volume["bind"] != "/execution-data" for volume in volumes)
+
+
+@pytest.mark.parametrize("io_uring", [None, "0", "1"])
+def test_client_io_uring_seccomp_is_opt_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, io_uring: str | None
+) -> None:
+    monkeypatch.setattr(executor_config_module.docker, "from_env", lambda: object())
+    monkeypatch.setattr(executor_config_module.os, "getuid", lambda: 0, raising=False)
+    monkeypatch.setattr(executor_config_module.os, "getgid", lambda: 0, raising=False)
+    if io_uring is None:
+        monkeypatch.delenv("EXPB_CLIENT_IO_URING", raising=False)
+    else:
+        monkeypatch.setenv("EXPB_CLIENT_IO_URING", io_uring)
+    scenario = make_scenario(tmp_path, security_opt=["no-new-privileges"])
+    config = ExecutorConfig(
+        scenario=scenario,
+        snapshot_service=StubSnapshotService(tmp_path),
+        paths=ScenariosPaths(work=tmp_path / "work", outputs=tmp_path / "outputs"),
+    )
+
+    security_opt = config.execution_client_security_opt
+    assert security_opt[0] == "no-new-privileges"
+    if io_uring != "1":
+        assert security_opt == ["no-new-privileges"]
+        return
+    assert len(security_opt) == 2
+    key, _, value = security_opt[1].partition("=")
+    profile = json.loads(value)
+    assert key == "seccomp"
+    assert profile["defaultAction"] == "SCMP_ACT_ERRNO"
+    allowed = {
+        name
+        for rule in profile["syscalls"]
+        if rule["action"] == "SCMP_ACT_ALLOW" and not rule.get("args")
+        for name in rule["names"]
+    }
+    assert {"io_uring_setup", "io_uring_enter", "io_uring_register", "read"} <= allowed
+
+
+def test_client_io_uring_rejects_a_scenario_seccomp_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(executor_config_module.docker, "from_env", lambda: object())
+    monkeypatch.setattr(executor_config_module.os, "getuid", lambda: 0, raising=False)
+    monkeypatch.setattr(executor_config_module.os, "getgid", lambda: 0, raising=False)
+    monkeypatch.setenv("EXPB_CLIENT_IO_URING", "1")
+    scenario = make_scenario(tmp_path, security_opt=["seccomp=unconfined"])
+
+    with pytest.raises(ValueError, match="EXPB_CLIENT_IO_URING"):
+        ExecutorConfig(
+            scenario=scenario,
+            snapshot_service=StubSnapshotService(tmp_path),
+            paths=ScenariosPaths(work=tmp_path / "work", outputs=tmp_path / "outputs"),
+        )
