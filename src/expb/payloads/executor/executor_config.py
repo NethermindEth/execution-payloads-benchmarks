@@ -26,13 +26,31 @@ from expb.configs.scenarios import (
     ScenariosPaths,
     ScenariosResources,
 )
-from expb.payloads.executor.seccomp import client_security_opt
 from expb.payloads.executor.services.alloy import ALLOY_PYROSCOPE_PORT
 from expb.payloads.executor.services.payload_server import PAYLOAD_SERVER_PORT
 from expb.payloads.executor.services.snapshots import SnapshotService
 
 
 EXECUTION_CLIENT_ALIAS = "execution-client"
+
+
+def client_security_opt(scenario_security_opt: list[str]) -> list[str]:
+    """
+    Security options of the execution client container.
+
+    Docker's default seccomp profile blocks the io_uring syscalls, so a client that
+    reads with io_uring silently falls back to synchronous I/O in the container.
+    EXPB_CLIENT_IO_URING=1 turns the seccomp filter off for the client container.
+    """
+    security_opt = list(scenario_security_opt)
+    if os.environ.get("EXPB_CLIENT_IO_URING", "0") != "1":
+        return security_opt
+    if any(opt.startswith("seccomp") for opt in security_opt):
+        raise ValueError(
+            "EXPB_CLIENT_IO_URING=1 conflicts with the scenario's own seccomp security_opt"
+        )
+    security_opt.append("seccomp=unconfined")
+    return security_opt
 
 
 # ExecutorConfig class is a collection of helper functions and configuration options for the Executor class

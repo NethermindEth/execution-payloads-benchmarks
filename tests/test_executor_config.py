@@ -256,18 +256,7 @@ def test_client_io_uring_seccomp_is_opt_in(
     if io_uring != "1":
         assert security_opt == ["no-new-privileges"]
         return
-    assert len(security_opt) == 2
-    key, _, value = security_opt[1].partition("=")
-    profile = json.loads(value)
-    assert key == "seccomp"
-    assert profile["defaultAction"] == "SCMP_ACT_ERRNO"
-    allowed = {
-        name
-        for rule in profile["syscalls"]
-        if rule["action"] == "SCMP_ACT_ALLOW" and not rule.get("args")
-        for name in rule["names"]
-    }
-    assert {"io_uring_setup", "io_uring_enter", "io_uring_register", "read"} <= allowed
+    assert security_opt == ["no-new-privileges", "seccomp=unconfined"]
 
 
 def test_client_io_uring_rejects_a_scenario_seccomp_profile(
@@ -277,7 +266,7 @@ def test_client_io_uring_rejects_a_scenario_seccomp_profile(
     monkeypatch.setattr(executor_config_module.os, "getuid", lambda: 0, raising=False)
     monkeypatch.setattr(executor_config_module.os, "getgid", lambda: 0, raising=False)
     monkeypatch.setenv("EXPB_CLIENT_IO_URING", "1")
-    scenario = make_scenario(tmp_path, security_opt=["seccomp=unconfined"])
+    scenario = make_scenario(tmp_path, security_opt=["seccomp=/profiles/client.json"])
 
     with pytest.raises(ValueError, match="EXPB_CLIENT_IO_URING"):
         ExecutorConfig(
