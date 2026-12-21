@@ -152,7 +152,14 @@ class BlockGenerator:
                 if attempt == RETRIES:
                     raise
                 backoff = 2**attempt
-                self.log.warning("RPC request failed, retrying", error=str(e), backoff_s=backoff)
+                # requests puts the URL, which may hold an API key, in its error messages.
+                status = getattr(getattr(e, "response", None), "status_code", None)
+                self.log.warning(
+                    "RPC request failed, retrying",
+                    error=type(e).__name__,
+                    status=status,
+                    backoff_s=backoff,
+                )
                 time.sleep(backoff)
         raise AssertionError("unreachable")
 
