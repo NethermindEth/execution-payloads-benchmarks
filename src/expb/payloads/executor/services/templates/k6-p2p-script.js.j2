@@ -1,0 +1,138 @@
+import http from 'k6/http';
+import { group, check, sleep } from 'k6';
+import exec from 'k6/execution';
+import { Gauge } from 'k6/metrics';
+
+// Drives the p2p feeder sidecar: each POST /next pushes one real block to the node as a devp2p
+// NewBlock and returns once the node reports it as head.
+
+const feederUrl = __ENV.EXPB_P2P_FEEDER_URL;
+const payloadsWarmup = parseInt(__ENV.EXPB_PAYLOADS_WARMUP || '0', 10);
+const payloadsDelay = parseFloat(__ENV.EXPB_PAYLOADS_DELAY || '0');
+const payloadsWarmupDelay = parseFloat(__ENV.EXPB_PAYLOADS_WARMUP_DELAY || '0');
+const warmupWait = parseInt(__ENV.EXPB_WARMUP_WAIT || '0', 10);
+const abortOnEOF = (__ENV.EXPB_ABORT_ON_EOF || '0') === '1';
+const perPayloadMetrics = (__ENV.EXPB_PER_PAYLOAD_METRICS || '0') === '1';
+const enableLogging = (__ENV.EXPB_ENABLE_LOGGING || '0') === '1';
+const perPayloadMetricsLogs = (__ENV.EXPB_PER_PAYLOAD_METRICS_LOGS || '0') === '1';
+const maxDiagnosticBodyLength = 512;
+// The feeder answers only after the node imported the block, which can take minutes on a cold
+// state; its own -head-timeout bounds the wait.
+const feedTimeout = '15m';
+const feedMethod = 'p2p_newBlock';
+
+const config = JSON.parse(open(__ENV.EXPB_CONFIG_FILE_PATH));
+export const options = config["options"];
+
+const slowestPayloads = new Gauge('expb_slowest_payloads');
+const slowestProcessing = new Gauge('expb_slowest_processing');
+
+function emitPerPayloadMetricsRow(idx, gasUsed, processingMs) {
+  if (!enableLogging || !perPayloadMetricsLogs) return;
+  const gas = gasUsed !== undefined && gasUsed !== '' ? gasUsed : 'n/a';
+  const processing = Number.isFinite(processingMs) ? processingMs.toFixed(2) : 'n/a';
+  console.log(
+    `EXPB_PER_PAYLOAD_METRIC idx=${idx} gas_used=${gas} processing_ms=${processing}`
+  );
+}
+
+function boundedResponseBody(response) {
+  const body = typeof response.body === 'string' ? response.body : '';
+  const compactBody = body.replace(/\s+/g, ' ');
+  if (compactBody.length <= maxDiagnosticBodyLength) return compactBody;
+  return compactBody.slice(0, maxDiagnosticBodyLength) + '...';
+}
+
+// Returns the feeder's FeedResult, or null when no blocks are left. Aborts the test on any
+// failure: a block the node rejected leaves it on a different chain than the other client.
+function checkFeedResponse(response, tags) {
+  if (response.status === 404) {
+    return null;
+  }
+
+  let result = null;
+  let diagnostic = response.status === 200 ? '' : `HTTP status ${response.status}`;
+  if (!diagnostic) {
+    try {
+      result = JSON.parse(response.body || '');
+    } catch (error) {
+      diagnostic = 'response body is not valid JSON';
+    }
+  }
+  if (!diagnostic && (!result || !Number.isFinite(result.elapsed_ms) || !Number.isFinite(result.number))) {
+    diagnostic = 'response is not a feed result';
+  }
+  const valid = diagnostic === '';
+
+  if (!valid) {
+    console.error(`[p2p] newBlock ${diagnostic}; response=${boundedResponseBody(response)}`);
+  }
+
+  check(response, {
+    'status_200': (x) => x.status === 200,
+    'block_imported': () => valid,
+  }, tags);
+
+  if (!valid) {
+    exec.test.abort(`[p2p] newBlock ${diagnostic}`);
+  }
+  return result;
+}
+
+function feedNextBlock(base_tags = {}, warmup = false) {
+  const startTime = Date.now();
+  const tags = { jrpc_method: feedMethod, kind: 'newBlock', ...base_tags };
+
+  let block = null;
+  group(feedMethod, function () {
+    const r = http.post(feederUrl + '/next', null, {
+      tags: tags,
+      responseType: 'text',
+      timeout: feedTimeout,
+      // 404 means the blocks file is exhausted, which must not count towards http_req_failed.
+      responseCallback: http.expectedStatuses(200, 404),
+    });
+    block = checkFeedResponse(r, tags);
+    if (!block) return;
+
+    if (!warmup) {
+      emitPerPayloadMetricsRow(block.idx, block.gas_used, block.elapsed_ms);
+    }
+
+    if (!warmup && perPayloadMetrics) {
+      // jrpc_id carries the block number, as it does for Engine API payloads.
+      const perPayloadMetricsTags = { ...tags, jrpc_id: block.number, gas_used: block.gas_used };
+      slowestPayloads.add(r.timings.duration, perPayloadMetricsTags);
+      slowestProcessing.add(block.elapsed_ms, perPayloadMetricsTags);
+    }
+  });
+
+  if (!block) {
+    if (abortOnEOF) exec.test.abort('No more blocks to feed');
+    return;
+  }
+
+  const delay = warmup ? payloadsWarmupDelay : payloadsDelay;
+  if (delay > 0) {
+    const remainingDelay = delay - (Date.now() - startTime) / 1000;
+    if (remainingDelay > 0) {
+      sleep(remainingDelay);
+    }
+  }
+}
+
+const base_tags = { testid: __ENV.testid || 'expb', tool: 'expb' };
+
+export function setup() {
+  for (let i = 0; i < payloadsWarmup; i++) {
+    feedNextBlock(base_tags, true);
+  }
+}
+
+export default function () {
+  if (exec.scenario.iterationInTest === 0 && warmupWait > 0) {
+    sleep(warmupWait);
+  }
+
+  feedNextBlock(base_tags, false);
+}

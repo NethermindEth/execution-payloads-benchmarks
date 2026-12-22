@@ -12,6 +12,7 @@ from docker.models.networks import Network as DockerNetwork
 from expb.clients import (
     CLIENT_ENGINE_PORT,
     CLIENT_METRICS_PORT,
+    CLIENT_P2P_PORT,
     CLIENT_RPC_PORT,
     CLIENT_RPC_WS_PORT,
     CLIENTS_JWT_SECRET_DIR,
@@ -32,6 +33,7 @@ from expb.payloads.executor.services.snapshots import SnapshotService
 
 
 EXECUTION_CLIENT_ALIAS = "execution-client"
+P2P_FEEDER_HTTP_PORT = 8080
 
 
 # ExecutorConfig class is a collection of helper functions and configuration options for the Executor class
@@ -128,7 +130,7 @@ class ExecutorConfig:
         # Executor Directories
         ## Payloads and FCUs
         self.payloads_file: Path = scenario.payloads_file
-        self.fcus_file: Path = scenario.fcus_file
+        self.fcus_file: Path | None = scenario.fcus_file
 
         ## Work directories
         self.work_dir: Path = paths.work
@@ -195,10 +197,23 @@ class ExecutorConfig:
             "/payloads/simulate-payloads.jsonl"
         )
 
+        self._p2p_feeder_container_blocks_file: str = "/blocks/blocks.jsonl"
+
         # Executor Exports config
         self.exports: Exports | None = exports
 
     # Executor Helper functions
+    @property
+    def uses_p2p(self) -> bool:
+        return self.network.value.uses_p2p
+
+    @staticmethod
+    def get_container_ip(container: Container, network: DockerNetwork) -> str:
+        container.reload()
+        if container.attrs is None:
+            raise ValueError("Container attributes are not available")
+        return container.attrs["NetworkSettings"]["Networks"][network.name]["IPAddress"]
+
     def get_execution_client_name(self) -> str:
         return self.execution_client.value.name.lower()
 
@@ -282,6 +297,13 @@ class ExecutorConfig:
             return f"http://{container_ip}:{CLIENT_RPC_PORT}"
         else:
             raise ValueError("Container attributes are not available")
+
+    def get_execution_client_ws_url(
+        self,
+        container: Container,
+        network: DockerNetwork,
+    ) -> str:
+        return f"ws://{self.get_container_ip(container, network)}:{CLIENT_RPC_WS_PORT}"
 
     def get_execution_client_sse_url(
         self,
@@ -409,6 +431,8 @@ class ExecutorConfig:
     def get_payload_server_volumes(
         self, drop_caches: bool = False, evm_warmup: bool = False
     ) -> dict[str, dict[str, str]]:
+        if self.fcus_file is None:
+            raise ValueError("The payload server needs a forkchoice updated requests file")
         volumes = {
             str(self.payloads_file.resolve()): {
                 "bind": self._payload_server_container_payloads_file,
@@ -484,6 +508,37 @@ class ExecutorConfig:
         else:
             raise ValueError("Container attributes are not available")
 
+    def get_p2p_feeder_container_name(self) -> str:
+        return self.get_container_name("p2p-feeder")
+
+    def get_p2p_feeder_container_image(self) -> str:
+        return self.docker_images.p2p_feeder
+
+    def get_p2p_feeder_volumes(self) -> dict[str, dict[str, str]]:
+        return {
+            str(self.payloads_file.resolve()): {
+                "bind": self._p2p_feeder_container_blocks_file,
+                "mode": "ro",
+            },
+        }
+
+    def get_p2p_feeder_command(self, el_rpc_url: str, el_ws_url: str) -> list[str]:
+        warmup = self.k6_payloads_warmup or 0
+        return [
+            "-mode=serve",
+            f"-blocks={self._p2p_feeder_container_blocks_file}",
+            f"-client={self.execution_client.value.name}",
+            f"-rpc-url={el_rpc_url}",
+            f"-ws-url={el_ws_url}",
+            f"-p2p-port={CLIENT_P2P_PORT}",
+            f"-http-addr=:{P2P_FEEDER_HTTP_PORT}",
+            f"-limit={warmup + self.k6_payloads_amount}",
+            f"-connect-timeout={self.startup_wait + self.json_rpc_wait_max_retries}s",
+        ]
+
+    def get_p2p_feeder_url(self, container: Container, network: DockerNetwork) -> str:
+        return f"http://{self.get_container_ip(container, network)}:{P2P_FEEDER_HTTP_PORT}"
+
     ### Grafana K6
     def get_k6_container_name(self) -> str:
         return self.get_container_name("k6")
@@ -528,6 +583,7 @@ class ExecutorConfig:
         collect_per_payload_metrics: bool,
         enable_logging: bool,
         per_payload_metrics_logs: bool,
+        p2p_feeder_url: str = "",
     ) -> list[str]:
         command = [
             "run",
@@ -535,12 +591,21 @@ class ExecutorConfig:
             "--summary-mode=full",
             f"--summary-export={self._k6_container_summary_file}",
             f"--env=EXPB_CONFIG_FILE_PATH={self._k6_container_config_file}",
-            f"--env=EXPB_JWTSECRET_FILE_PATH={self._k6_container_jwt_secret_file}",
-            f"--env=EXPB_PAYLOAD_SERVER_URL={payload_server_url}",
+        ]
+        if p2p_feeder_url:
+            command.append(f"--env=EXPB_P2P_FEEDER_URL={p2p_feeder_url}")
+        else:
+            command.extend(
+                [
+                    f"--env=EXPB_JWTSECRET_FILE_PATH={self._k6_container_jwt_secret_file}",
+                    f"--env=EXPB_PAYLOAD_SERVER_URL={payload_server_url}",
+                    f"--env=EXPB_ENGINE_ENDPOINT={execution_client_engine_url}",
+                ]
+            )
+        command += [
             f"--env=EXPB_PAYLOADS_DELAY={self.k6_payloads_delay}",
             f"--env=EXPB_PAYLOADS_WARMUP_DELAY={self.k6_payloads_warmup_delay}",
             f"--env=EXPB_PAYLOADS_WARMUP={self.k6_payloads_warmup}",
-            f"--env=EXPB_ENGINE_ENDPOINT={execution_client_engine_url}",
             f"--env=EXPB_PER_PAYLOAD_METRICS={int(collect_per_payload_metrics)}",
             f"--env=EXPB_ENABLE_LOGGING={int(enable_logging)}",
             f"--env=EXPB_PER_PAYLOAD_METRICS_LOGS={int(per_payload_metrics_logs)}",

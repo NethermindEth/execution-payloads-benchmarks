@@ -49,6 +49,8 @@ The application uses [Typer](https://typer.tiangolo.com/) for the CLI interface.
 - `execute_scenarios` - Runs multiple benchmark scenarios (optionally in a loop)
 - `compress_payloads` - Compresses multiple smaller payloads into larger blocks
 - `send_payloads` - Directly sends payloads to an execution engine endpoint
+- `generate_blocks` - Writes the blocks file (exact block RLP + total difficulty) that p2p networks replay
+- `send_blocks` - Feeds a blocks file to a running node over devp2p (P2P counterpart of `send_payloads`, used to align snapshot heads)
 
 ### Execution Client Support
 
@@ -61,6 +63,7 @@ The tool supports multiple Ethereum execution clients, each with their own confi
 - Erigon
 - Ethrex
 - NimbusEL
+- XDPoSChain (`xdposchain`, XDC only)
 
 Each client implementation extends `ClientConfig` and defines:
 
@@ -68,6 +71,25 @@ Each client implementation extends `ClientConfig` and defines:
 - Client-specific command-line flags
 - Network-specific configurations
 - Prometheus metrics endpoint path
+
+### P2P Networks (XDC)
+
+Networks whose `NetworkConfig.block_transport` is `P2P` (currently `xdc`) have no Engine API. On
+them the executor starts the Go sidecar in [p2p-feeder/](p2p-feeder/) instead of the payload
+server:
+
+- **Peering:** the feeder makes the client dial it (`admin_addPeer`, plus `admin_addTrustedPeer`
+  on XDPoSChain). It speaks XDC's `eth/100` and mirrors the client's own status, so the client
+  never syncs from it.
+- **Feeding:** k6 ([k6-p2p-script.js.j2](src/expb/payloads/executor/services/templates/k6-p2p-script.js.j2))
+  calls `POST /next`. The feeder pushes one `NewBlock` and answers when the client's `newHeads`
+  reports it. Feeding starts after the snapshot head, which must be in the blocks file.
+- **Per-block timings:** after teardown, the clients' own timings are parsed from their logs into
+  `client-block-metrics.jsonl` ([client_block_metrics.py](src/expb/payloads/executor/client_block_metrics.py)).
+- **Scenario rules:** `fcus` is optional and `skip` is rejected. A client must list the network in
+  `ClientConfig.networks`.
+
+The feeder has its own Go tests: `cd p2p-feeder && go test ./...`.
 
 ### Snapshot Backends
 
@@ -245,6 +267,8 @@ After running a scenario, outputs are stored in `<outputs-directory>/expb-execut
 - `k6-results.jsonl` - Detailed metrics (if file export enabled)
 - `config.alloy` - Grafana Alloy configuration
 - `<client_type>.log` - Execution client logs
+- `container-stats.jsonl` / `container-stats-summary.json` - Execution client container CPU, memory, disk and network usage (Docker stats, ~1 s)
+- `client-block-metrics.jsonl` - Client-reported per-block timings (p2p networks)
 - `volumes/` - Additional Docker volumes
 - `commands/` - Output from extra commands (cmd-0.log, cmd-1.log, etc.)
 
@@ -261,11 +285,11 @@ The YAML configuration file ([example-expb.yaml](example-expb.yaml)) defines:
 
 ### Scenario Configuration Keys
 
-- `client` - Execution client (nethermind, besu, geth, reth, erigon, ethrex, nimbusel)
+- `client` - Execution client (nethermind, besu, geth, reth, erigon, ethrex, nimbusel, xdposchain)
 - `snapshot_source` - Path to snapshot directory or ZFS snapshot name
 - `payloads` - Path to payloads JSONL file
-- `fcus` - Path to forkchoice updates JSONL file
-- `network` - Ethereum network (mainnet, sepolia, holesky)
+- `fcus` - Path to forkchoice updates JSONL file (Engine API networks only)
+- `network` - Network (mainnet, xdc)
 - `snapshot_backend` - overlay (default), zfs, or copy
 - `amount` - Number of payloads to execute
 - `warmup` - Number of warmup payloads (no metrics collected)

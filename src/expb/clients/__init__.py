@@ -18,6 +18,7 @@ from expb.clients.geth import GethConfig
 from expb.clients.nethermind import NethermindConfig
 from expb.clients.nimbusel import NimbusELConfig
 from expb.clients.reth import RethConfig
+from expb.clients.xdposchain import XdposchainConfig
 
 
 class Client(Enum):
@@ -28,6 +29,7 @@ class Client(Enum):
     ERIGON = ErigonConfig()
     ETHREX = EthrexConfig()
     NIMBUSEL = NimbusELConfig()
+    XDPOSCHAIN = XdposchainConfig()
 
     @classmethod
     def from_name(cls, name: str) -> "Client":

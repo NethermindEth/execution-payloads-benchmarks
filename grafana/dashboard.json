@@ -2018,7 +2018,7 @@
                     "spec": {
                       "disableTextWrap": false,
                       "editorMode": "code",
-                      "expr": "avg by(testid) ({\"k6_http_req_duration_$quantile_stat\", tool=\"expb\", testid=~\"$testid\", jrpc_method=~\"engine_newPayloadV.*\", name!=\"payload_fetch\", group!~\"::setup::.*\"})",
+                      "expr": "avg by(testid) ({\"k6_http_req_duration_$quantile_stat\", tool=\"expb\", testid=~\"$testid\", jrpc_method=~\"engine_newPayloadV.*|p2p_newBlock\", name!=\"payload_fetch\", group!~\"::setup::.*\"})",
                       "fullMetaSearch": false,
                       "includeNullMetadata": true,
                       "instant": false,

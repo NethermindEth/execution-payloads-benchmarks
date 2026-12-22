@@ -5,6 +5,9 @@ from jinja2 import Template
 
 from expb.clients import Client
 
+ENGINE_API_REQUEST_KINDS = ("newPayload", "forkchoiceUpdated")
+P2P_REQUEST_KINDS = ("newBlock",)
+
 
 def build_k6_script_config(
     test_id: str,
@@ -18,6 +21,7 @@ def build_k6_script_config(
     max_vus: int = 2,
     time_unit: str = "1s",
     setup_timeout: str | None = "10m",
+    request_kinds: tuple[str, ...] = ENGINE_API_REQUEST_KINDS,
 ):
     if rate and rate > 0:
         # If duration not provided, compute from iterations/rate
@@ -50,10 +54,11 @@ def build_k6_script_config(
         "options": {
             "scenarios": {scenario_name: scenario},
             "thresholds": {
-                "http_req_failed{kind:newPayload}": ["rate < 0.01"],
-                "http_req_failed{kind:forkchoiceUpdated}": ["rate < 0.01"],
-                "checks{kind:newPayload}": ["rate == 1"],
-                "checks{kind:forkchoiceUpdated}": ["rate == 1"],
+                **{
+                    f"http_req_failed{{kind:{kind}}}": ["rate < 0.01"]
+                    for kind in request_kinds
+                },
+                **{f"checks{{kind:{kind}}}": ["rate == 1"] for kind in request_kinds},
             },
             "systemTags": [
                 "scenario",
@@ -79,11 +84,13 @@ def build_k6_script_config(
     }
 
 
-def get_k6_script_content() -> str:
+def get_k6_script_content(p2p: bool = False) -> str:
     # Get the directory containing this file
     current_dir = Path(__file__).parent
     templates_dir = current_dir / "templates"
-    template_file = templates_dir / "k6-script.js.j2"
+    template_file = templates_dir / (
+        "k6-p2p-script.js.j2" if p2p else "k6-script.js.j2"
+    )
 
     # Set up Jinja2 environment
     template = Template(template_file.read_text())

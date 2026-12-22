@@ -191,3 +191,113 @@ function createRuntime(failureKind = '', failureResponse = null) {{
 
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
+
+
+def test_k6_p2p_script_feeds_blocks_and_aborts_on_feeder_failure() -> None:
+    result = run_k6_p2p_driver("""
+const ok = (number) => ({ status: 200, body: JSON.stringify({ idx: number - 100, number, hash: '0x01', gas_used: 21000, tx_count: 1, elapsed_ms: 1.5 }) });
+
+let { context, records } = createRuntime([ok(101), ok(102), ok(103), ok(104)]);
+context.setup();
+context.defaultFunction();
+context.defaultFunction();
+const valid = { ...records };
+
+({ context, records } = createRuntime([ok(101), { status: 502, body: '{"error":"node disconnected while importing block 102"}' }, ok(103)]));
+let aborted = false;
+try {
+  context.setup();
+} catch (error) {
+  if (!(error instanceof BenchmarkAbort)) throw error;
+  aborted = true;
+}
+const failed = { aborted, posts: records.posts, errors: records.errors, checks: records.checks.map((c) => c.result.block_imported) };
+
+({ context, records } = createRuntime([{ status: 404, body: '{"error":"no more blocks to feed"}' }]));
+context.defaultFunction();
+const exhausted = { aborts: records.aborts.length, rows: records.rows.length, checks: records.checks.length, expectedStatuses: records.expectedStatuses };
+
+process.stdout.write(JSON.stringify({ valid, failed, exhausted }));
+""")
+
+    valid = result["valid"]
+    assert valid["posts"] == 4
+    assert valid["rows"] == [
+        "EXPB_PER_PAYLOAD_METRIC idx=3 gas_used=21000 processing_ms=1.50",
+        "EXPB_PER_PAYLOAD_METRIC idx=4 gas_used=21000 processing_ms=1.50",
+    ]
+    assert [g["name"] for g in valid["gauges"]] == [
+        "expb_slowest_payloads", "expb_slowest_processing",
+        "expb_slowest_payloads", "expb_slowest_processing",
+    ]
+    assert valid["gauges"][1]["value"] == 1.5
+    assert valid["gauges"][1]["tags"]["jrpc_id"] == 103
+    assert valid["gauges"][1]["tags"]["kind"] == "newBlock"
+
+    failed = result["failed"]
+    assert failed["aborted"] is True
+    assert failed["posts"] == 2
+    assert failed["checks"] == [True, False]
+    assert "HTTP status 502" in failed["errors"][0]
+
+    assert result["exhausted"] == {
+        "aborts": 0, "rows": 0, "checks": 0, "expectedStatuses": [200, 404]
+    }
+
+
+def run_k6_p2p_driver(test_body: str) -> dict:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to execute the K6 script")
+
+    script = get_k6_script_content(p2p=True)
+    script = re.sub(r"^import .*;\r?\n", "", script, flags=re.MULTILINE)
+    script = script.replace("export const options", "const options")
+    script = script.replace("export function setup", "function setup")
+    script = script.replace("export default function ()", "function defaultFunction()")
+    script += "\nglobalThis.setup = setup; globalThis.defaultFunction = defaultFunction;\n"
+
+    driver = f"""
+const vm = require('node:vm');
+class BenchmarkAbort extends Error {{}}
+function createRuntime(responses) {{
+  const records = {{ checks: [], errors: [], aborts: [], rows: [], gauges: [], posts: 0, sleeps: [] }};
+  const context = {{
+    __ENV: {{
+      EXPB_CONFIG_FILE_PATH: '/config.json', EXPB_P2P_FEEDER_URL: 'http://feeder:8080',
+      EXPB_PAYLOADS_WARMUP: '2', EXPB_ENABLE_LOGGING: '1', EXPB_PER_PAYLOAD_METRICS_LOGS: '1',
+      EXPB_PER_PAYLOAD_METRICS: '1',
+    }},
+    open: () => '{{"options":{{}}}}',
+    Gauge: function Gauge(name) {{ this.add = (value, tags) => records.gauges.push({{ name, value, tags }}); }},
+    exec: {{
+      vu: {{ idInTest: 1 }}, scenario: {{ iterationInTest: 0 }},
+      test: {{ abort: (message) => {{ records.aborts.push(message); throw new BenchmarkAbort(message); }} }},
+    }},
+    group: (_name, action) => action(),
+    sleep: (duration) => records.sleeps.push(duration),
+    http: {{
+      expectedStatuses: (...statuses) => ({{ statuses }}),
+      post: (url, _payload, options) => {{
+        if (url !== 'http://feeder:8080/next') throw new Error('unexpected URL ' + url);
+        records.expectedStatuses = options.responseCallback.statuses;
+        const response = responses[records.posts++];
+        return {{ ...response, timings: {{ duration: 2, waiting: 1 }} }};
+      }},
+    }},
+    check: (response, checkFunctions, tags) => {{
+      const result = {{}};
+      for (const [name, checkFunction] of Object.entries(checkFunctions)) result[name] = Boolean(checkFunction(response));
+      records.checks.push({{ result, tags }});
+      return Object.values(result).every(Boolean);
+    }},
+    console: {{ error: (message) => records.errors.push(message), log: (message) => records.rows.push(message) }},
+  }};
+  vm.runInNewContext({json.dumps(script)}, context);
+  return {{ context, records }};
+}}
+""" + test_body
+    result = subprocess.run([node, "-e", driver], capture_output=True, text=True)
+
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)

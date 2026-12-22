@@ -25,6 +25,12 @@ from docker.models.networks import Network
 from expb.configs.exports import Pyroscope
 from expb.configs.scenarios import Scenarios
 from expb.logging import Logger
+from expb.payloads.executor.client_block_metrics import (
+    ClientBlockMetric,
+    ClientBlockMetricsCollector,
+    write_client_block_metrics,
+)
+from expb.payloads.executor.container_stats import ContainerStatsSampler
 from expb.payloads.executor.executor_config import ExecutorConfig
 from expb.payloads.executor.exports_utils import add_pyroscope_config
 from expb.payloads.executor.perf import fold_perf_script, summarize_folded
@@ -32,6 +38,8 @@ from expb.payloads.executor.services.alloy import (
     get_alloy_config,
 )
 from expb.payloads.executor.services.k6 import (
+    ENGINE_API_REQUEST_KINDS,
+    P2P_REQUEST_KINDS,
     build_k6_script_config,
     get_k6_script_content,
 )
@@ -116,9 +124,11 @@ class Executor:
         self._dotnet_trace_process: subprocess.Popen | None = None
         self._dotnet_trace_diag_dir: Path | None = None
         self._dotnet_root_cache: str | None = None
+        self._p2p_first_fed_block: int | None = None
         self._perf_process: subprocess.Popen | None = None
         self._perf_dir: Path | None = None
         self._perf_host_pid: int | None = None
+        self._container_stats: ContainerStatsSampler | None = None
 
     # Scenario Setup
     def prepare_directories(self) -> None:
@@ -313,10 +323,27 @@ class Executor:
         self.config.docker_client.images.pull(self.config.execution_client_image)
         self.config.docker_client.images.pull(self.config.get_k6_container_image())
         self.config.docker_client.images.pull(self.config.get_alloy_container_image())
-        self.config.docker_client.images.pull(
-            self.config.get_payload_server_container_image()
-        )
+        if self.config.uses_p2p:
+            self._pull_or_use_local_image(self.config.get_p2p_feeder_container_image())
+        else:
+            self.config.docker_client.images.pull(
+                self.config.get_payload_server_container_image()
+            )
         self.log.info("docker images updated")
+
+    def _pull_or_use_local_image(self, image: str) -> None:
+        # The default feeder image is built locally from p2p-feeder/ and is not in any registry.
+        try:
+            self.config.docker_client.images.pull(image)
+        except docker.errors.APIError as e:
+            try:
+                self.config.docker_client.images.get(image)
+            except docker.errors.ImageNotFound:
+                raise RuntimeError(
+                    f"Cannot pull {image} and it is not available locally; "
+                    "build it with `docker build -t expb-p2p-feeder:latest p2p-feeder`"
+                ) from e
+            self.log.warning("Image not pullable, using the local one", image=image)
 
     # Execution Client Setup
     def prepare_jwt_secret_file(self) -> None:
@@ -684,6 +711,8 @@ class Executor:
         )
         if dottrace_entrypoint:
             run_kwargs["entrypoint"] = dottrace_entrypoint
+        elif self.config.execution_client.value.docker_entrypoint:
+            run_kwargs["entrypoint"] = self.config.execution_client.value.docker_entrypoint
         if self.config.resources and self.config.resources.cpuset is not None:
             run_kwargs["cpuset_cpus"] = self.config.resources.cpuset
         if self.config.resources and self.config.resources.mem_swappiness is not None:
@@ -940,6 +969,13 @@ class Executor:
         self.log.info("perf profile folded", **summarize_folded(folded))
 
     def first_payload_parent_number(self) -> int | None:
+        if self.config.uses_p2p:
+            # A blocks file starts with the snapshot head; feeding starts right after it.
+            with self.config.payloads_file.open(encoding="utf-8") as blocks:
+                for line in blocks:
+                    if line.strip():
+                        return int(json.loads(line)["number"])
+            return None
         skip = self.config.k6_payloads_skip or 0
         with self.config.payloads_file.open(encoding="utf-8") as payloads:
             for index, line in enumerate(payloads):
@@ -965,7 +1001,13 @@ class Executor:
             "id": 1,
         }
         max_attempts = self.config.startup_wait + self.config.json_rpc_wait_max_retries
-        wait_for_head = self.config.startup_block is not None or self.config.startup_wait_for_head
+        # The feeder checks the node head once, when it peers. A Nethermind snapshot replays the
+        # blocks above its persisted state on startup, so its head must settle first.
+        wait_for_head = (
+            self.config.startup_block is not None
+            or self.config.startup_wait_for_head
+            or self.config.uses_p2p
+        )
         parent_number = self.first_payload_parent_number() if wait_for_head else None
         required_block = max(
             (block for block in (self.config.startup_block, parent_number) if block is not None),
@@ -1322,6 +1364,135 @@ class Executor:
         container = self.config.docker_client.containers.run(**run_kwargs)
         return container
 
+    def _start_engine_api_payload_server(
+        self,
+        options: ExecutorExecuteOptions,
+        execution_client_container: Container,
+        containers_network: Network,
+        execution_client_rpc_url: str,
+    ) -> Container:
+        if options.evm_warmup:
+            self.prepare_simulate_file()
+
+        # Resolve SSE data feed URL if the client supports it and client
+        # metrics are enabled.  The SSE stream provides real-time
+        # per-block processing times (no polling interval staleness).
+        client_sse_url = ""
+        if options.client_metrics:
+            sse_path = self.config.execution_client.value.sse_data_feed_path
+            if sse_path:
+                client_sse_url = self.config.get_execution_client_sse_url(
+                    execution_client_container,
+                    containers_network,
+                )
+                self.log.info(
+                    "Client metrics enabled (SSE data feed)",
+                    url=client_sse_url,
+                )
+            else:
+                self.log.warning(
+                    "Client metrics requested but client has no sse_data_feed_path configured",
+                    client=self.config.get_execution_client_name(),
+                )
+
+        # Start payload server ASAP — it reads raw files directly and
+        # will be ready by the time the execution client finishes starting.
+        self.log.info("Preparing payload server script")
+        self.prepare_payload_server_script()
+
+        self.log.info(
+            "Starting payload server",
+            image=self.config.get_payload_server_container_image(),
+            evm_warmup=options.evm_warmup,
+            drop_caches=options.drop_caches,
+            client_metrics=bool(client_sse_url),
+        )
+        payload_server_container = self.start_payload_server(
+            container_network=containers_network,
+            el_rpc_url=execution_client_rpc_url,
+            drop_caches=options.drop_caches,
+            drop_caches_sync=options.drop_caches_sync,
+            evm_warmup=options.evm_warmup,
+            client_sse_url=client_sse_url,
+        )
+        return payload_server_container
+
+    def _warn_options_unsupported_on_p2p(self, options: ExecutorExecuteOptions) -> None:
+        unsupported = {
+            "evm_warmup": options.evm_warmup,
+            "drop_caches": options.drop_caches,
+            "client_metrics": options.client_metrics,
+        }
+        for name, enabled in unsupported.items():
+            if enabled:
+                self.log.warning(
+                    "Option is not supported on p2p networks and is ignored",
+                    option=name,
+                    network=self.config.network.value.name,
+                )
+
+    def _start_p2p_feeder(
+        self,
+        execution_client_container: Container,
+        containers_network: Network,
+        execution_client_rpc_url: str,
+    ) -> str:
+        el_ws_url = self.config.get_execution_client_ws_url(
+            execution_client_container,
+            containers_network,
+        )
+        self.log.info(
+            "Starting p2p feeder",
+            image=self.config.get_p2p_feeder_container_image(),
+            blocks_file=self.config.payloads_file,
+        )
+        run_kwargs = dict(
+            image=self.config.get_p2p_feeder_container_image(),
+            name=self.config.get_p2p_feeder_container_name(),
+            labels=self._container_labels(),
+            volumes=self.config.get_p2p_feeder_volumes(),
+            command=self.config.get_p2p_feeder_command(
+                el_rpc_url=execution_client_rpc_url,
+                el_ws_url=el_ws_url,
+            ),
+            detach=True,
+            restart_policy=NO_RESTART_POLICY,
+            network=containers_network.name,
+        )
+        if self.config.resources and self.config.resources.infra_cpuset is not None:
+            run_kwargs["cpuset_cpus"] = self.config.resources.infra_cpuset
+        container = self.config.docker_client.containers.run(**run_kwargs)
+        p2p_feeder_url = self.config.get_p2p_feeder_url(container, containers_network)
+        self.log.info("Waiting for the client to peer with the p2p feeder")
+        status = self.wait_for_p2p_feeder(p2p_feeder_url)
+        next_block = status.get("next_block")
+        self._p2p_first_fed_block = int(next_block) if next_block is not None else None
+        return p2p_feeder_url
+
+    def wait_for_p2p_feeder(self, p2p_feeder_url: str) -> dict:
+        max_attempts = self.config.startup_wait + self.config.json_rpc_wait_max_retries
+        for attempt in range(1, max_attempts + 1):
+            try:
+                response = requests.get(f"{p2p_feeder_url}/ready", timeout=5)
+                if response.ok:
+                    status = response.json()
+                    self.log.info(
+                        "Client peered with the p2p feeder",
+                        attempts=attempt,
+                        status=status,
+                    )
+                    return status
+                if response.status_code == 500:
+                    try:
+                        detail = response.json().get("error", response.text)
+                    except ValueError:
+                        detail = response.text
+                    raise Exception(f"P2P feeder failed: {detail}")
+            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+                pass
+            time.sleep(1)
+        raise Exception(f"Client did not peer with the p2p feeder after {max_attempts} attempts")
+
     def wait_for_payload_server(
         self,
         payload_server_url: str,
@@ -1351,7 +1522,9 @@ class Executor:
         # Create k6 script file
         self.config.k6_script_file.touch(mode=0o666, exist_ok=True)
         # Write k6 script content
-        self.config.k6_script_file.write_text(get_k6_script_content())
+        self.config.k6_script_file.write_text(
+            get_k6_script_content(p2p=self.config.uses_p2p)
+        )
         # Write k6 script config file
         k6_config = build_k6_script_config(
             test_id=self.config.test_id,
@@ -1360,6 +1533,9 @@ class Executor:
             iterations=self.config.k6_payloads_amount,
             duration=self.config.k6_duration,
             setup_timeout=self.config.k6_warmup_duration,
+            request_kinds=(
+                P2P_REQUEST_KINDS if self.config.uses_p2p else ENGINE_API_REQUEST_KINDS
+            ),
         )
         self.config.k6_config_file.write_text(json.dumps(k6_config))
         self.log.info(
@@ -1376,6 +1552,7 @@ class Executor:
         collect_per_payload_metrics: bool = False,
         enable_logging: bool = False,
         per_payload_metrics_logs: bool = False,
+        p2p_feeder_url: str = "",
     ) -> bytes:
         # Prepare k6 container volumes
         k6_container_volumes = self.config.get_k6_volumes()
@@ -1387,6 +1564,7 @@ class Executor:
             collect_per_payload_metrics=collect_per_payload_metrics,
             enable_logging=enable_logging,
             per_payload_metrics_logs=per_payload_metrics_logs,
+            p2p_feeder_url=p2p_feeder_url,
         )
 
         # Prepare k6 container environment variables
@@ -1544,6 +1722,76 @@ class Executor:
                 f"{self._format_table_cell(idx, 7, True)} | "
                 f"{self._format_table_cell(gas_used, 10, True)} | "
                 f"{self._format_table_cell(processing_ms, 15, True)} |"
+            )
+        print(separator)
+
+    def _save_client_block_metrics(
+        self,
+        collector: ClientBlockMetricsCollector,
+        print_table: bool,
+    ) -> None:
+        metrics = collector.metrics()
+        first_measured_block = None
+        if self.config.uses_p2p and self._p2p_first_fed_block is not None:
+            # Blocks below the first fed one are the snapshot replaying itself on startup.
+            metrics = [m for m in metrics if m.number >= self._p2p_first_fed_block]
+            first_measured_block = self._p2p_first_fed_block + (
+                self.config.k6_payloads_warmup or 0
+            )
+            # XDPoSChain only logs gas as MGas with three decimals; the blocks file is exact.
+            fed_blocks = self._read_blocks_file_totals()
+            for metric in metrics:
+                if metric.number in fed_blocks:
+                    metric.gas_used, metric.tx_count = fed_blocks[metric.number]
+        if not metrics:
+            return
+        output_file = self.config.outputs_dir / "client-block-metrics.jsonl"
+        write_client_block_metrics(metrics, output_file, first_measured_block)
+        self.log.info(
+            "Saved client-reported block metrics",
+            blocks=len(metrics),
+            output_file=output_file,
+        )
+        if print_table:
+            measured = [
+                metric
+                for metric in metrics
+                if first_measured_block is None or metric.number >= first_measured_block
+            ]
+            self._print_client_block_metrics_table(measured)
+
+    def _read_blocks_file_totals(self) -> dict[int, tuple[int, int]]:
+        totals: dict[int, tuple[int, int]] = {}
+        with self.config.payloads_file.open(encoding="utf-8") as blocks:
+            for line in blocks:
+                if not line.strip():
+                    continue
+                record = json.loads(line)
+                if "gasUsed" in record and "txCount" in record:
+                    totals[int(record["number"])] = (
+                        int(record["gasUsed"]),
+                        int(record["txCount"]),
+                    )
+        return totals
+
+    def _print_client_block_metrics_table(self, metrics: list[ClientBlockMetric]) -> None:
+        separator = "+-------------+------------+-----------------+"
+        print("Client-reported block processing:")
+        print(separator)
+        print(
+            "| "
+            f"{self._format_table_cell('block', 11)} | "
+            f"{self._format_table_cell('gas_used', 10)} | "
+            f"{self._format_table_cell('processing_ms', 15)} |"
+        )
+        print(separator)
+        for metric in metrics:
+            gas_used = "n/a" if metric.gas_used is None else str(metric.gas_used)
+            print(
+                "| "
+                f"{self._format_table_cell(metric.number, 11, True)} | "
+                f"{self._format_table_cell(gas_used, 10, True)} | "
+                f"{self._format_table_cell(f'{metric.processing_ms:.2f}', 15, True)} |"
             )
         print(separator)
 
@@ -1707,6 +1955,19 @@ class Executor:
             shutil.rmtree(self._dotnet_trace_diag_dir, ignore_errors=True)
             self._dotnet_trace_diag_dir = None
 
+    def _stop_container_stats(self) -> None:
+        if self._container_stats is None:
+            return
+        summary = self._container_stats.stop()
+        self._container_stats = None
+        self.log.info("Execution client resource usage", **summary)
+        try:
+            (self.config.outputs_dir / "container-stats-summary.json").write_text(
+                json.dumps(summary, indent=2)
+            )
+        except OSError as e:
+            self.log.error("Failed to save container stats summary", error=e)
+
     def cleanup_scenario(
         self,
         print_logs_to_console: bool = False,
@@ -1751,6 +2012,12 @@ class Executor:
             stop_timeout=3,
             print_console=print_logs_to_console,
         )
+        self._teardown_container(
+            self.config.get_p2p_feeder_container_name(),
+            log_file=self.config.outputs_dir / "p2p-feeder.log",
+            stop_timeout=3,
+            print_console=print_logs_to_console,
+        )
 
         self._teardown_container(
             self.config.get_alloy_container_name(),
@@ -1761,6 +2028,9 @@ class Executor:
         # the runtime emit its method rundown, without which the .nettrace stacks do not resolve.
         self._stop_dotnet_trace_collector()
 
+        self._stop_container_stats()
+
+        client_block_metrics = ClientBlockMetricsCollector(self.config.execution_client)
         execution_client_mounts = self._teardown_container(
             self.config.get_execution_client_container_name(),
             log_file=(
@@ -1773,7 +2043,17 @@ class Executor:
             # can exceed 120s; raise it with EXPB_STOP_TIMEOUT.
             stop_timeout=int(os.environ.get("EXPB_STOP_TIMEOUT", "120")),
             print_console=print_logs_to_console,
+            line_callback=(
+                client_block_metrics.add_line if client_block_metrics.supported else None
+            ),
         )
+        try:
+            self._save_client_block_metrics(
+                client_block_metrics,
+                print_table=print_logs_to_console and print_per_payload_metrics_table,
+            )
+        except Exception as e:
+            self.log.error("Failed to save client-reported block metrics", error=e)
         if execution_client_mounts:
             for volume in execution_client_mounts:
                 if volume.get("Type") == "volume":
@@ -1940,6 +2220,13 @@ class Executor:
                 restart_retries=options.client_restart_retries,
             )
 
+            self._container_stats = ContainerStatsSampler(
+                execution_client_container,
+                self.config.outputs_dir / "container-stats.jsonl",
+                logger=self.log,
+            )
+            self._container_stats.start()
+
             # Get execution client RPC URL immediately (container IP is
             # assigned on network attach, no need to wait for RPC readiness).
             execution_client_rpc_url = self.config.get_execution_client_rpc_url(
@@ -1947,51 +2234,16 @@ class Executor:
                 containers_network,
             )
 
-            # Build simulate payloads file if EVM warmup is enabled
-            if options.evm_warmup:
-                self.prepare_simulate_file()
-
-            # Resolve SSE data feed URL if the client supports it and client
-            # metrics are enabled.  The SSE stream provides real-time
-            # per-block processing times (no polling interval staleness).
-            client_sse_url = ""
-            if options.client_metrics:
-                sse_path = self.config.execution_client.value.sse_data_feed_path
-                if sse_path:
-                    client_sse_url = self.config.get_execution_client_sse_url(
-                        execution_client_container,
-                        containers_network,
-                    )
-                    self.log.info(
-                        "Client metrics enabled (SSE data feed)",
-                        url=client_sse_url,
-                    )
-                else:
-                    self.log.warning(
-                        "Client metrics requested but client has no sse_data_feed_path configured",
-                        client=self.config.get_execution_client_name(),
-                    )
-
-            # Start payload server ASAP — it reads raw files directly and
-            # will be ready by the time the execution client finishes starting.
-            self.log.info("Preparing payload server script")
-            self.prepare_payload_server_script()
-
-            self.log.info(
-                "Starting payload server",
-                image=self.config.get_payload_server_container_image(),
-                evm_warmup=options.evm_warmup,
-                drop_caches=options.drop_caches,
-                client_metrics=bool(client_sse_url),
-            )
-            payload_server_container = self.start_payload_server(
-                container_network=containers_network,
-                el_rpc_url=execution_client_rpc_url,
-                drop_caches=options.drop_caches,
-                drop_caches_sync=options.drop_caches_sync,
-                evm_warmup=options.evm_warmup,
-                client_sse_url=client_sse_url,
-            )
+            payload_server_container: Container | None = None
+            if self.config.uses_p2p:
+                self._warn_options_unsupported_on_p2p(options)
+            else:
+                payload_server_container = self._start_engine_api_payload_server(
+                    options=options,
+                    execution_client_container=execution_client_container,
+                    containers_network=containers_network,
+                    execution_client_rpc_url=execution_client_rpc_url,
+                )
 
             if self.config.resources and self.config.resources.limit_bandwidth:
                 self.log.info(
@@ -2025,18 +2277,34 @@ class Executor:
             # Start extra commands in parallel
             self.start_extra_commands(execution_client_container)
 
-            payload_server_url = self.config.get_payload_server_url(
-                payload_server_container,
-                containers_network,
-            )
-            self.log.info("Waiting for payload server to be ready")
-            try:
-                self.wait_for_payload_server(
-                    payload_server_url=payload_server_url,
+            p2p_feeder_url = ""
+            payload_server_url = ""
+            execution_client_engine_url = ""
+            if self.config.uses_p2p:
+                p2p_feeder_url = self._start_p2p_feeder(
+                    execution_client_container=execution_client_container,
+                    containers_network=containers_network,
+                    execution_client_rpc_url=execution_client_rpc_url,
                 )
-            except Exception as e:
-                self.log.error("Failed to wait for payload server", error=e)
-                raise e
+            elif payload_server_container is not None:
+                payload_server_url = self.config.get_payload_server_url(
+                    payload_server_container,
+                    containers_network,
+                )
+                self.log.info("Waiting for payload server to be ready")
+                try:
+                    self.wait_for_payload_server(
+                        payload_server_url=payload_server_url,
+                    )
+                except Exception as e:
+                    self.log.error("Failed to wait for payload server", error=e)
+                    raise e
+                execution_client_engine_url = (
+                    self.config.get_execution_client_engine_url(
+                        execution_client_container,
+                        containers_network,
+                    )
+                )
 
             self.log.info("Preparing K6 script")
             self.prepare_k6_script()
@@ -2044,10 +2312,6 @@ class Executor:
             self.log.info(
                 "Running K6",
                 k6_docker_image=self.config.get_k6_container_image(),
-            )
-            execution_client_engine_url = self.config.get_execution_client_engine_url(
-                execution_client_container,
-                containers_network,
             )
             enable_k6_logging = (
                 options.print_logs_to_console or options.per_payload_metrics_logs
@@ -2059,6 +2323,7 @@ class Executor:
                 collect_per_payload_metrics=options.collect_per_payload_metrics,
                 enable_logging=enable_k6_logging,
                 per_payload_metrics_logs=options.per_payload_metrics_logs,
+                p2p_feeder_url=p2p_feeder_url,
             )
 
             self._log_system_diagnostics("System state after benchmark")

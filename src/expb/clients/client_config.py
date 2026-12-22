@@ -21,6 +21,8 @@ class ClientConfig:
         prometheus_metrics_path: str = "/metrics",
         sse_data_feed_path: str | None = None,
         entrypoint: str | None = None,
+        networks: tuple[Network, ...] = (Network.MAINNET,),
+        docker_entrypoint: list[str] | None = None,
     ):
         self.name = name
         self.default_image = default_image
@@ -29,6 +31,11 @@ class ClientConfig:
         self.prometheus_metrics_path = prometheus_metrics_path
         self.sse_data_feed_path = sse_data_feed_path
         self.entrypoint = entrypoint
+        self.networks = networks
+        self.docker_entrypoint = docker_entrypoint
+
+    def supports_network(self, network: Network) -> bool:
+        return network in self.networks
 
     def get_command(
         self,
