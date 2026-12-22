@@ -9,7 +9,8 @@ from expb.send_blocks import app as send_blocks_app
 from expb.send_payloads import app as send_payloads_app
 from expb.version import app as version_app
 
-app = typer.Typer()
+# Locals in tracebacks would print RPC URLs, which may embed API keys.
+app = typer.Typer(pretty_exceptions_show_locals=False)
 
 typer_apps = [
     generate_payloads_app,

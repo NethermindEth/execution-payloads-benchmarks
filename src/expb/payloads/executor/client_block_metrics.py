@@ -13,7 +13,7 @@ from pathlib import Path
 from expb.clients import Client
 
 _NETHERMIND_SLOW_BLOCK_MARKER = '"msg":"Slow block"'
-# Clients log through a TTY, and Nethermind's console colours numbers and hashes even inside JSON.
+# Nethermind's console colours numbers and hashes even inside JSON, with or without a TTY.
 _ANSI_ESCAPE_PATTERN = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _XDPOSCHAIN_SEGMENT_PATTERN = re.compile(r"Imported new chain segment\s+(?P<fields>.*)$")
 _LOGFMT_FIELD_PATTERN = re.compile(r'(?P<key>[A-Za-z_]+)=(?P<value>"(?:[^"\\]|\\.)*"|\S+)')
@@ -136,7 +136,9 @@ class ClientBlockMetricsCollector:
     def add_line(self, line: str) -> None:
         if self._parser is None:
             return
-        metric = self._parser(_ANSI_ESCAPE_PATTERN.sub("", line))
+        if "\x1b" in line:
+            line = _ANSI_ESCAPE_PATTERN.sub("", line)
+        metric = self._parser(line)
         if metric is not None:
             self._metrics[metric.number] = metric
 

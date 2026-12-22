@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import docker.errors
 import pytest
 import rlp
 from eth_utils import keccak
@@ -506,6 +507,49 @@ def test_block_generator_retries_failed_requests(monkeypatch: pytest.MonkeyPatch
     assert session.post.call_count == 2
 
 
+def _http_error(status: int) -> Mock:
+    response = Mock(status_code=status)
+    response.raise_for_status.side_effect = block_generator_module.requests.HTTPError(
+        f"{status} Error for url: http://node/secret-key", response=response
+    )
+    return response
+
+
+def test_block_generator_does_not_retry_rejected_requests_and_hides_the_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(block_generator_module.time, "sleep", lambda _: None)
+    generator = BlockGenerator(
+        rpc_url="http://node/secret-key", start_block=1, end_block=1,
+        output_file=Path("unused"), logger=Mock(),
+    )
+    session = Mock()
+    session.post.return_value = _http_error(403)
+    monkeypatch.setattr(generator, "_session", lambda: session)
+
+    with pytest.raises(RPCError) as error:
+        generator.rpc("debug_getRawBlock", ["0x1"])
+
+    assert session.post.call_count == 1
+    assert "secret-key" not in str(error.value)
+    assert error.value.__cause__ is None
+
+
+def test_block_generator_falls_back_to_rebuild_when_debug_methods_get_http_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    generator = BlockGenerator(
+        rpc_url="http://node", start_block=1, end_block=1, output_file=Path("unused"),
+        logger=Mock(),
+    )
+    session = Mock()
+    session.post.return_value = _http_error(405)
+    monkeypatch.setattr(generator, "_session", lambda: session)
+
+    assert generator._detect_raw_block_method(1) == block_generator_module.REBUILD_METHOD
+    assert session.post.call_count == 2
+
+
 def test_send_blocks_command_stops_at_the_target_head() -> None:
     command = build_send_command(
         client=Client.NETHERMIND,
@@ -563,3 +607,24 @@ def test_client_block_metrics_take_exact_gas_from_the_blocks_file(
     assert [(r["gas_used"], r["tx_count"]) for r in records] == [
         (1_234_567 + n, n % 7) for n in (101, 102, 103)
     ]
+
+
+def test_pulling_images_falls_back_to_a_locally_built_feeder() -> None:
+    config = Mock(uses_p2p=True, docker_client=Mock())
+    config.get_p2p_feeder_container_image.return_value = "expb-p2p-feeder:latest"
+    pulled = []
+
+    def pull(image: str) -> None:
+        pulled.append(image)
+        if image == "expb-p2p-feeder:latest":
+            raise docker.errors.APIError("pull access denied")
+
+    config.docker_client.images.pull.side_effect = pull
+    executor = Executor(config=config, logger=Mock())
+
+    executor.pull_docker_images()
+    assert "expb-p2p-feeder:latest" in pulled
+
+    config.docker_client.images.get.side_effect = docker.errors.ImageNotFound("missing")
+    with pytest.raises(RuntimeError, match="docker build"):
+        executor.pull_docker_images()

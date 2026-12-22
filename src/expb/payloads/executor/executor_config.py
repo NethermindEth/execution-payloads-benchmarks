@@ -197,7 +197,6 @@ class ExecutorConfig:
             "/payloads/simulate-payloads.jsonl"
         )
 
-        ## P2P feeder config
         self._p2p_feeder_container_blocks_file: str = "/blocks/blocks.jsonl"
 
         # Executor Exports config
@@ -509,7 +508,6 @@ class ExecutorConfig:
         else:
             raise ValueError("Container attributes are not available")
 
-    ### P2P feeder
     def get_p2p_feeder_container_name(self) -> str:
         return self.get_container_name("p2p-feeder")
 

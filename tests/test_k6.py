@@ -215,7 +215,7 @@ const failed = { aborted, posts: records.posts, errors: records.errors, checks: 
 
 ({ context, records } = createRuntime([{ status: 404, body: '{"error":"no more blocks to feed"}' }]));
 context.defaultFunction();
-const exhausted = { aborts: records.aborts.length, rows: records.rows.length, checks: records.checks.length };
+const exhausted = { aborts: records.aborts.length, rows: records.rows.length, checks: records.checks.length, expectedStatuses: records.expectedStatuses };
 
 process.stdout.write(JSON.stringify({ valid, failed, exhausted }));
 """)
@@ -240,7 +240,9 @@ process.stdout.write(JSON.stringify({ valid, failed, exhausted }));
     assert failed["checks"] == [True, False]
     assert "HTTP status 502" in failed["errors"][0]
 
-    assert result["exhausted"] == {"aborts": 0, "rows": 0, "checks": 0}
+    assert result["exhausted"] == {
+        "aborts": 0, "rows": 0, "checks": 0, "expectedStatuses": [200, 404]
+    }
 
 
 def run_k6_p2p_driver(test_body: str) -> dict:
@@ -275,8 +277,10 @@ function createRuntime(responses) {{
     group: (_name, action) => action(),
     sleep: (duration) => records.sleeps.push(duration),
     http: {{
-      post: (url) => {{
+      expectedStatuses: (...statuses) => ({{ statuses }}),
+      post: (url, _payload, options) => {{
         if (url !== 'http://feeder:8080/next') throw new Error('unexpected URL ' + url);
+        records.expectedStatuses = options.responseCallback.statuses;
         const response = responses[records.posts++];
         return {{ ...response, timings: {{ duration: 2, waiting: 1 }} }};
       }},

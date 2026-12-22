@@ -47,7 +47,8 @@ func parseOptions(args []string) (options, error) {
 	fs.StringVar(&o.client, "client", "", "node implementation: nethermind or xdposchain")
 	fs.StringVar(&o.rpcURL, "rpc-url", "", "node JSON-RPC HTTP URL (needs the admin namespace)")
 	fs.StringVar(&o.wsURL, "ws-url", "", "node JSON-RPC WebSocket URL, for newHeads")
-	fs.IntVar(&o.p2pPort, "p2p-port", 30303, "TCP port the feeder listens on for the node")
+	// Not 30303: on host networking that is usually the node's own p2p port.
+	fs.IntVar(&o.p2pPort, "p2p-port", 30313, "TCP port the feeder listens on for the node")
 	fs.StringVar(&o.advertiseIP, "advertise-ip", "", "IP the node dials the feeder at (default: the local address that routes to the node RPC)")
 	fs.StringVar(&o.httpAddr, "http-addr", ":8080", "listen address of the HTTP API in serve mode")
 	fs.IntVar(&o.limit, "limit", 0, "maximum blocks to feed (0: all)")

@@ -6,7 +6,6 @@ import { Gauge } from 'k6/metrics';
 // Drives the p2p feeder sidecar: each POST /next pushes one real block to the node as a devp2p
 // NewBlock and returns once the node reports it as head.
 
-// --- Env / config ---
 const feederUrl = __ENV.EXPB_P2P_FEEDER_URL;
 const payloadsWarmup = parseInt(__ENV.EXPB_PAYLOADS_WARMUP || '0', 10);
 const payloadsDelay = parseFloat(__ENV.EXPB_PAYLOADS_DELAY || '0');
@@ -22,11 +21,9 @@ const maxDiagnosticBodyLength = 512;
 const feedTimeout = '15m';
 const feedMethod = 'p2p_newBlock';
 
-// Load k6 options JSON
 const config = JSON.parse(open(__ENV.EXPB_CONFIG_FILE_PATH));
 export const options = config["options"];
 
-// --- Metrics ---
 const slowestPayloads = new Gauge('expb_slowest_payloads');
 const slowestProcessing = new Gauge('expb_slowest_processing');
 
@@ -92,6 +89,8 @@ function feedNextBlock(base_tags = {}, warmup = false) {
       tags: tags,
       responseType: 'text',
       timeout: feedTimeout,
+      // 404 means the blocks file is exhausted, which must not count towards http_req_failed.
+      responseCallback: http.expectedStatuses(200, 404),
     });
     block = checkFeedResponse(r, tags);
     if (!block) return;

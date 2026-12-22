@@ -321,12 +321,27 @@ class Executor:
         self.config.docker_client.images.pull(self.config.execution_client_image)
         self.config.docker_client.images.pull(self.config.get_k6_container_image())
         self.config.docker_client.images.pull(self.config.get_alloy_container_image())
-        self.config.docker_client.images.pull(
-            self.config.get_p2p_feeder_container_image()
-            if self.config.uses_p2p
-            else self.config.get_payload_server_container_image()
-        )
+        if self.config.uses_p2p:
+            self._pull_or_use_local_image(self.config.get_p2p_feeder_container_image())
+        else:
+            self.config.docker_client.images.pull(
+                self.config.get_payload_server_container_image()
+            )
         self.log.info("docker images updated")
+
+    def _pull_or_use_local_image(self, image: str) -> None:
+        # The default feeder image is built locally from p2p-feeder/ and is not in any registry.
+        try:
+            self.config.docker_client.images.pull(image)
+        except docker.errors.APIError as e:
+            try:
+                self.config.docker_client.images.get(image)
+            except docker.errors.ImageNotFound:
+                raise RuntimeError(
+                    f"Cannot pull {image} and it is not available locally; "
+                    "build it with `docker build -t expb-p2p-feeder:latest p2p-feeder`"
+                ) from e
+            self.log.warning("Image not pullable, using the local one", image=image)
 
     # Execution Client Setup
     def prepare_jwt_secret_file(self) -> None:
@@ -1354,7 +1369,6 @@ class Executor:
         containers_network: Network,
         execution_client_rpc_url: str,
     ) -> Container:
-        # Build simulate payloads file if EVM warmup is enabled
         if options.evm_warmup:
             self.prepare_simulate_file()
 

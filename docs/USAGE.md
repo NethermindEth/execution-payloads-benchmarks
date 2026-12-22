@@ -234,7 +234,7 @@ expb send-blocks [OPTIONS]
 * `--blocks-file PATH`: Blocks file from generate-blocks; it must contain the node's head  [required]
 * `--stop-at INTEGER`: Last block to feed (default: end of the file)
 * `--advertise-ip TEXT`: IP the node dials the feeder at (default: the address routing to the node)
-* `--p2p-port INTEGER`: Feeder p2p port  [default: 30303]
+* `--p2p-port INTEGER`: Feeder p2p port; must differ from the node's when on host networking  [default: 30313]
 * `--docker-network TEXT`: Docker network to run the feeder in (default: host networking)
 * `--feeder-image TEXT`: P2P feeder image  [default: expb-p2p-feeder:latest]
 * `--log-level TEXT`: Log level (e.g., DEBUG, INFO, WARNING)  [default: INFO]

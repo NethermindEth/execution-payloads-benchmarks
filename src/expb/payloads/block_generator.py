@@ -142,6 +142,7 @@ class BlockGenerator:
             time.sleep(wait)
 
     def _post(self, payload: dict) -> dict:
+        method = payload.get("method")
         for attempt in range(1, RETRIES + 1):
             self._throttle()
             try:
@@ -149,13 +150,17 @@ class BlockGenerator:
                 response.raise_for_status()
                 return response.json()
             except (requests.RequestException, ValueError) as e:
-                if attempt == RETRIES:
-                    raise
-                backoff = 2**attempt
                 # requests puts the URL, which may hold an API key, in its error messages.
                 status = getattr(getattr(e, "response", None), "status_code", None)
+                rejected = status is not None and 400 <= status < 500 and status != 429
+                if rejected or attempt == RETRIES:
+                    raise RPCError(
+                        f"{method}: {type(e).__name__} (HTTP status {status})"
+                    ) from None
+                backoff = 2**attempt
                 self.log.warning(
                     "RPC request failed, retrying",
+                    method=method,
                     error=type(e).__name__,
                     status=status,
                     backoff_s=backoff,

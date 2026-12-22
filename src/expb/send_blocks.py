@@ -4,13 +4,14 @@ import docker
 import typer
 from typing_extensions import Annotated
 
-from expb.clients import CLIENT_P2P_PORT, Client
+from expb.clients import Client
 from expb.configs.defaults import P2P_FEEDER_DEFAULT_IMAGE
 from expb.logging import setup_logging
 
 app = typer.Typer()
 
 FEEDER_BLOCKS_FILE = "/blocks/blocks.jsonl"
+FEEDER_SEND_P2P_PORT = 30313
 
 
 def build_send_command(
@@ -51,7 +52,9 @@ def send_blocks(
         str | None,
         typer.Option(help="IP the node dials the feeder at (default: the address routing to the node)"),
     ] = None,
-    p2p_port: Annotated[int, typer.Option(help="Feeder p2p port")] = CLIENT_P2P_PORT,
+    p2p_port: Annotated[
+        int, typer.Option(help="Feeder p2p port; must differ from the node's when on host networking")
+    ] = FEEDER_SEND_P2P_PORT,
     docker_network: Annotated[
         str | None,
         typer.Option(help="Docker network to run the feeder in (default: host networking)"),
