@@ -30,6 +30,7 @@ from expb.payloads.executor.client_block_metrics import (
     ClientBlockMetricsCollector,
     write_client_block_metrics,
 )
+from expb.payloads.executor.container_stats import ContainerStatsSampler
 from expb.payloads.executor.executor_config import ExecutorConfig
 from expb.payloads.executor.exports_utils import add_pyroscope_config
 from expb.payloads.executor.perf import fold_perf_script, summarize_folded
@@ -127,6 +128,7 @@ class Executor:
         self._perf_process: subprocess.Popen | None = None
         self._perf_dir: Path | None = None
         self._perf_host_pid: int | None = None
+        self._container_stats: ContainerStatsSampler | None = None
 
     # Scenario Setup
     def prepare_directories(self) -> None:
@@ -1953,6 +1955,19 @@ class Executor:
             shutil.rmtree(self._dotnet_trace_diag_dir, ignore_errors=True)
             self._dotnet_trace_diag_dir = None
 
+    def _stop_container_stats(self) -> None:
+        if self._container_stats is None:
+            return
+        summary = self._container_stats.stop()
+        self._container_stats = None
+        self.log.info("Execution client resource usage", **summary)
+        try:
+            (self.config.outputs_dir / "container-stats-summary.json").write_text(
+                json.dumps(summary, indent=2)
+            )
+        except OSError as e:
+            self.log.error("Failed to save container stats summary", error=e)
+
     def cleanup_scenario(
         self,
         print_logs_to_console: bool = False,
@@ -2012,6 +2027,8 @@ class Executor:
         # Stop the collector while the client runtime is still alive: the stop request makes
         # the runtime emit its method rundown, without which the .nettrace stacks do not resolve.
         self._stop_dotnet_trace_collector()
+
+        self._stop_container_stats()
 
         client_block_metrics = ClientBlockMetricsCollector(self.config.execution_client)
         execution_client_mounts = self._teardown_container(
@@ -2202,6 +2219,13 @@ class Executor:
                 perf=options.perf,
                 restart_retries=options.client_restart_retries,
             )
+
+            self._container_stats = ContainerStatsSampler(
+                execution_client_container,
+                self.config.outputs_dir / "container-stats.jsonl",
+                logger=self.log,
+            )
+            self._container_stats.start()
 
             # Get execution client RPC URL immediately (container IP is
             # assigned on network attach, no need to wait for RPC readiness).

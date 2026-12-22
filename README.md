@@ -88,7 +88,8 @@ After the execution of an scenario the outputs will be stored inside the specifi
   * Grafana K6 process logs: `k6.log`.
   * Grafana Alloy generated configuration: `config.alloy`.
   * Execution client logs: `<client_type>.log`.
-  * Client-reported per-block processing times, when the client logs them: `client-block-metrics.jsonl`.
+  * Client-reported per-block processing times on p2p networks (xdc): `client-block-metrics.jsonl`.
+  * Execution client container resource usage, sampled about once a second (CPU cores, memory without page cache, cumulative disk and network bytes): `container-stats.jsonl`, with mean/max/totals in `container-stats-summary.json`.
   * P2P feeder logs, on p2p networks (xdc): `p2p-feeder.log`.
   * Execution client additional docker volumes directory for any additional volume thats requires it: `volumes`.
     * If no source directory/file is specified then a `<volume-name>` directory will be created.

@@ -267,6 +267,8 @@ After running a scenario, outputs are stored in `<outputs-directory>/expb-execut
 - `k6-results.jsonl` - Detailed metrics (if file export enabled)
 - `config.alloy` - Grafana Alloy configuration
 - `<client_type>.log` - Execution client logs
+- `container-stats.jsonl` / `container-stats-summary.json` - Execution client container CPU, memory, disk and network usage (Docker stats, ~1 s)
+- `client-block-metrics.jsonl` - Client-reported per-block timings (p2p networks)
 - `volumes/` - Additional Docker volumes
 - `commands/` - Output from extra commands (cmd-0.log, cmd-1.log, etc.)
 
