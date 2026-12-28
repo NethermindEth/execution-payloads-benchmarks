@@ -181,12 +181,64 @@ function fetchNextPair() {
     gasUsed: meta.gas_used,
     fcuMethod: meta.fcu_method || 'engine_forkchoiceUpdated',
     prevClientProcessingMs: meta.prev_client_processing_ms,
+    finalClientMetric: meta.final_client_metric === true,
   };
 }
 
 // Track previous pair so we can tag client_processing metrics correctly
 // (the metric for block N arrives in block N+1's metadata)
 let prevPair = null;
+
+function emitClientProcessingMetric(processingMs, pair, base_tags) {
+  if (!(processingMs > 0)) return;
+  const cpTags = { kind: 'newPayload', jrpc_method: pair.method, ...base_tags };
+  if (pair.jrpcId !== undefined) cpTags.jrpc_id = pair.jrpcId;
+  if (pair.gasUsed !== undefined) cpTags.gas_used = pair.gasUsed;
+  clientProcessing.add(processingMs, cpTags);
+}
+
+function warnFinalClientMetric(idx, reason) {
+  console.warn(`[payload-server] final client metric ${reason} idx=${idx}`);
+  return null;
+}
+
+function fetchFinalClientMetric(idx) {
+  const resp = http.get(payloadServerUrl + '/final-client-metric', {
+    tags: { name: 'client_metric' },
+    responseType: 'text',
+    timeout: '4s',
+  });
+
+  if (resp.status !== 200) {
+    return warnFinalClientMetric(idx, 'unavailable');
+  }
+
+  let body;
+  try {
+    body = JSON.parse(resp.body || '');
+  } catch (error) {
+    return warnFinalClientMetric(idx, 'malformed');
+  }
+
+  if (
+    body === null
+    || typeof body !== 'object'
+    || Array.isArray(body)
+    || !Object.prototype.hasOwnProperty.call(body, 'processing_ms')
+  ) {
+    return warnFinalClientMetric(idx, 'malformed');
+  }
+
+  const processingMs = body.processing_ms;
+  if (
+    typeof processingMs !== 'number'
+    || !Number.isFinite(processingMs)
+    || processingMs <= 0
+  ) {
+    return warnFinalClientMetric(idx, 'unavailable');
+  }
+  return processingMs;
+}
 
 function processNextPayload(base_tags = {}, warmup = false) {
   const pair = fetchNextPair();
@@ -285,10 +337,14 @@ function processNextPayload(base_tags = {}, warmup = false) {
   // Skip 0 values — the gauge may not have been updated yet when scraped.
   // Always tag with jrpc_id/gas_used so Grafana can align by block, not timestamp.
   if (!warmup && pair.prevClientProcessingMs > 0 && prevPair) {
-    const cpTags = { kind: 'newPayload', jrpc_method: prevPair.method, ...base_tags };
-    if (prevPair.jrpcId !== undefined) cpTags.jrpc_id = prevPair.jrpcId;
-    if (prevPair.gasUsed !== undefined) cpTags.gas_used = prevPair.gasUsed;
-    clientProcessing.add(pair.prevClientProcessingMs, cpTags);
+    emitClientProcessingMetric(pair.prevClientProcessingMs, prevPair, base_tags);
+  }
+
+  // The final block has no following /next request to carry its SSE metric.
+  // Read its one-shot metric after both Engine calls, without advancing payloads.
+  if (!warmup && pair.finalClientMetric) {
+    const processingMs = fetchFinalClientMetric(idx);
+    emitClientProcessingMetric(processingMs, pair, base_tags);
   }
   prevPair = warmup ? null : pair;
 

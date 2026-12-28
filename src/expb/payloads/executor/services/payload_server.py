@@ -323,6 +323,25 @@ def warmup_block(idx, simulate_json):
 # processing time when the next /next request arrives.
 _prev_block_number = None
 _prev_idx = None
+_final_metric_block_number = None
+_final_metric_lock = threading.Lock()
+
+
+def get_client_processing_ms(block_number):
+    processing_ms = sse_client.get_processing_ms(block_number)
+    if processing_ms is None:
+        print(
+            f"[payload-server] client_metric block_number={block_number} "
+            "not yet available",
+            flush=True,
+        )
+    else:
+        print(
+            f"[payload-server] client_metric block_number={block_number} "
+            f"processing_ms={processing_ms:.1f}",
+            flush=True,
+        )
+    return processing_ms
 
 
 class RequestHandler(BaseHTTPRequestHandler):
@@ -339,11 +358,36 @@ class RequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(b"ok")
         elif self.path == "/next":
             self._handle_next()
+        elif self.path == "/final-client-metric":
+            self._handle_final_client_metric()
         else:
             self.send_error(404, "Not Found")
 
+    def _handle_final_client_metric(self):
+        global sse_client, _final_metric_block_number
+
+        with _final_metric_lock:
+            block_number = _final_metric_block_number
+            _final_metric_block_number = None
+
+        if sse_client is None or block_number is None:
+            self.send_error(404, "No final client metric pending")
+            return
+
+        processing_ms = get_client_processing_ms(block_number)
+        if processing_ms is None:
+            self.send_error(404, "Final client metric not available")
+            return
+
+        body = json.dumps({"processing_ms": processing_ms}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+
     def _handle_next(self):
         global reader, sse_client, _prev_block_number, _prev_idx
+        global _final_metric_block_number
         result = reader.next_pair()
 
         if result is None:
@@ -381,24 +425,23 @@ class RequestHandler(BaseHTTPRequestHandler):
         # Skip warmup blocks (prev_idx < CLIENT_SSE_SKIP).
         if (sse_client and _prev_block_number is not None
                 and _prev_idx is not None and _prev_idx >= CLIENT_SSE_SKIP):
-            processing_ms = sse_client.get_processing_ms(_prev_block_number)
+            processing_ms = get_client_processing_ms(_prev_block_number)
             if processing_ms is not None:
                 meta["prev_client_processing_ms"] = processing_ms
-                print(
-                    f"[payload-server] client_metric block_number={_prev_block_number} "
-                    f"processing_ms={processing_ms:.1f}",
-                    flush=True,
-                )
-            else:
-                print(
-                    f"[payload-server] client_metric block_number={_prev_block_number} "
-                    f"not yet available",
-                    flush=True,
-                )
 
         # Remember current block number and index for next iteration
-        _prev_block_number = meta.get("block_number")
+        block_number = meta.get("block_number")
+        _prev_block_number = block_number
         _prev_idx = idx
+        if (
+            sse_client
+            and idx == SKIP + TOTAL - 1
+            and idx >= CLIENT_SSE_SKIP
+            and block_number is not None
+        ):
+            meta["final_client_metric"] = True
+            with _final_metric_lock:
+                _final_metric_block_number = block_number
 
         # Drop OS page cache before the block (cold storage mode)
         dc_ok, dc_ms, dc_err = drop_caches_block(idx)

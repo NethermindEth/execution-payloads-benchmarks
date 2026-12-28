@@ -120,6 +120,69 @@ process.stdout.write(JSON.stringify({ failedCases, successfulCases: phases.lengt
     assert result == {"failedCases": 24, "successfulCases": 2}
 
 
+def test_k6_final_client_metric_is_single_shot_and_tagged() -> None:
+    result = run_k6_driver("""
+let { context, records } = createRuntime();
+records.finalMarkerAt = 0;
+records.finalResponse = { status: 200, body: JSON.stringify({ processing_ms: 7.5 }) };
+context.defaultFunction();
+if (records.fetches !== 1 || records.finalGets !== 1) throw new Error('one final metric read expected');
+if (records.finalTimeouts[0] !== '4s') throw new Error('final metric timeout was not bounded');
+if (records.posts.length !== 2 || records.checks.length !== 2) throw new Error('engine request count changed');
+if (records.gauges.length !== 3) throw new Error('final client metric gauge missing');
+const finalGauge = records.gauges.at(-1);
+if (finalGauge.name !== 'expb_client_processing' || finalGauge.value !== 7.5) throw new Error('final gauge value changed');
+if (finalGauge.tags.jrpc_id !== 100 || finalGauge.tags.gas_used !== 42) throw new Error('final gauge tags changed');
+
+({ context, records } = createRuntime());
+records.finalMarkerAt = 1;
+records.prevMetricAt = 1;
+records.finalResponse = { status: 200, body: JSON.stringify({ processing_ms: 8.5 }) };
+context.defaultFunction();
+context.defaultFunction();
+if (records.fetches !== 2 || records.finalGets !== 1) throw new Error('final metric read was not single-shot');
+if (records.posts.length !== 4 || records.checks.length !== 4) throw new Error('engine request count changed');
+const clientGauges = records.gauges.filter(({ name }) => name === 'expb_client_processing');
+if (clientGauges.length !== 2 || clientGauges[0].tags.jrpc_id !== 100 || clientGauges[1].tags.jrpc_id !== 101) {
+  throw new Error('client processing block tags changed');
+}
+
+({ context, records } = createRuntime());
+records.finalMarkerAt = 0;
+records.finalResponse = { status: 404, body: 'not available' };
+context.defaultFunction();
+if (records.finalGets !== 1 || records.gauges.some(({ name }) => name === 'expb_client_processing')) {
+  throw new Error('missing final metric fabricated a value');
+}
+if (records.warnings.length !== 1) throw new Error('missing final metric warning missing');
+
+for (const body of ['null', '{', '{"processing_ms":"7"}', '{"processing_ms":true}']) {
+  ({ context, records } = createRuntime());
+  records.finalMarkerAt = 0;
+  records.finalResponse = { status: 200, body };
+  context.defaultFunction();
+  if (records.finalGets !== 1 || records.warnings.length !== 1) throw new Error('invalid final metric was not rejected');
+  if (records.gauges.some(({ name }) => name === 'expb_client_processing')) throw new Error('invalid final metric fabricated a value');
+}
+
+({ context, records } = createRuntime());
+context.defaultFunction();
+if (records.finalGets !== 0) throw new Error('non-SSE run caused a final metric read');
+
+({ context, records } = createRuntime('', null, { EXPB_PAYLOADS_WARMUP: '1' }));
+records.finalMarkerAt = 0;
+context.setup();
+context.defaultFunction();
+if (records.finalGets !== 0) throw new Error('warmup caused a final metric read');
+process.stdout.write(JSON.stringify({
+  one: records.finalGets,
+  checked: true,
+}));
+""")
+
+    assert result == {"one": 0, "checked": True}
+
+
 def run_k6_driver(test_body: str) -> dict:
     node = shutil.which("node")
     if node is None:
@@ -141,16 +204,17 @@ function engineResponse(kind, status = 'VALID') {{
   const result = kind === 'newPayload' ? payloadStatus : {{ payloadStatus }};
   return {{ status: 200, body: JSON.stringify({{ result }}) }};
 }}
-function createRuntime(failureKind = '', failureResponse = null) {{
-  const records = {{ checks: [], errors: [], aborts: [], rows: [], gauges: [], posts: [], sleeps: [], fetches: 0 }};
+function createRuntime(failureKind = '', failureResponse = null, env = {{}}) {{
+  const records = {{ checks: [], errors: [], warnings: [], aborts: [], rows: [], gauges: [], posts: [], sleeps: [], fetches: 0, finalGets: 0, finalTimeouts: [], finalMarkerAt: undefined, prevMetricAt: undefined, finalResponse: {{ status: 200, body: JSON.stringify({{ processing_ms: 7 }}) }} }};
   const context = {{
     __ENV: {{
       EXPB_CONFIG_FILE_PATH: '/config.json', EXPB_JWTSECRET_FILE_PATH: '/jwt.hex',
       EXPB_PAYLOADS_WARMUP: '3', EXPB_ENABLE_LOGGING: '1', EXPB_PER_PAYLOAD_METRICS_LOGS: '1',
       EXPB_PER_PAYLOAD_METRICS: '1', EXPB_PAYLOADS_DELAY: '1', EXPB_PAYLOADS_WARMUP_DELAY: '1',
+      ...env,
     }},
     open: (path) => path === '/config.json' ? '{{"options":{{}}}}' : '00'.repeat(32),
-    Gauge: function Gauge(name) {{ this.add = (value) => records.gauges.push({{ name, value }}); }},
+    Gauge: function Gauge(name) {{ this.add = (value, tags) => records.gauges.push({{ name, value, tags }}); }},
     encoding: {{ b64encode: () => '' }},
     crypto: {{ createHMAC: () => ({{ update: () => {{}}, digest: () => '' }}) }},
     exec: {{
@@ -160,9 +224,17 @@ function createRuntime(failureKind = '', failureResponse = null) {{
     group: (_name, action) => action(),
     sleep: (duration) => records.sleeps.push(duration),
     http: {{
-      get: () => {{
+      get: (url, options) => {{
+        if (url.endsWith('/final-client-metric')) {{
+          records.finalGets++;
+          records.finalTimeouts.push(options.timeout);
+          return records.finalResponse;
+        }}
         const idx = records.fetches++;
-        return {{ status: 200, body: JSON.stringify({{ idx, gas_used: 42 }}) + '\\t{{}}\\t{{}}' }};
+        const meta = {{ idx, gas_used: 42, jrpc_id: 100 + idx, method: 'engine_newPayloadV1' }};
+        if (idx === records.finalMarkerAt) meta.final_client_metric = true;
+        if (idx === records.prevMetricAt) meta.prev_client_processing_ms = 6.5;
+        return {{ status: 200, body: JSON.stringify(meta) + '\\t{{}}\\t{{}}' }};
       }},
       post: (_url, _payload, options) => {{
         const kind = options.tags.kind;
@@ -177,7 +249,7 @@ function createRuntime(failureKind = '', failureResponse = null) {{
       records.checks.push({{ result, tags }});
       return Object.values(result).every(Boolean);
     }},
-    console: {{ error: (message) => records.errors.push(message), log: (message) => records.rows.push(message) }},
+    console: {{ error: (message) => records.errors.push(message), warn: (message) => records.warnings.push(message), log: (message) => records.rows.push(message) }},
   }};
   vm.runInNewContext({json.dumps(script)}, context);
   return {{ context, records }};
