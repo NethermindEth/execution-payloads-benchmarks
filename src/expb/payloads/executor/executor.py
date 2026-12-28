@@ -27,7 +27,12 @@ from expb.configs.scenarios import Scenarios
 from expb.logging import Logger
 from expb.payloads.executor.executor_config import ExecutorConfig
 from expb.payloads.executor.exports_utils import add_pyroscope_config
-from expb.payloads.executor.perf import fold_perf_script, summarize_folded
+from expb.payloads.executor.perf import (
+    fold_perf_script,
+    fold_perf_script_with_timeline,
+    summarize_folded,
+    write_perf_timeline,
+)
 from expb.payloads.executor.services.alloy import (
     get_alloy_config,
 )
@@ -119,6 +124,7 @@ class Executor:
         self._perf_process: subprocess.Popen | None = None
         self._perf_dir: Path | None = None
         self._perf_host_pid: int | None = None
+        self._perf_timeline_anchor_ns: int | None = None
 
     # Scenario Setup
     def prepare_directories(self) -> None:
@@ -739,20 +745,27 @@ class Executor:
         perf_dir.mkdir(parents=True, exist_ok=True)
         self._perf_dir = perf_dir
         self._perf_host_pid = pid
+        timeline_enabled = os.environ.get("EXPB_PERF_TIMELINE") == "1"
+        self._perf_timeline_anchor_ns = (
+            time.time_ns() - time.monotonic_ns() if timeline_enabled else None
+        )
+        perf_command = [
+            "perf",
+            "record",
+            "--freq",
+            str(frequency),
+            "--call-graph",
+            self._PERF_CALL_GRAPH,
+            "--pid",
+            str(pid),
+            "--output",
+            str(perf_dir / "perf.data"),
+        ]
+        if timeline_enabled:
+            perf_command.extend(("--clockid", "mono"))
         record_log = (perf_dir / "perf-record.log").open("ab")
         self._perf_process = subprocess.Popen(
-            [
-                "perf",
-                "record",
-                "--freq",
-                str(frequency),
-                "--call-graph",
-                self._PERF_CALL_GRAPH,
-                "--pid",
-                str(pid),
-                "--output",
-                str(perf_dir / "perf.data"),
-            ],
+            perf_command,
             stdout=record_log,
             stderr=record_log,
         )
@@ -768,8 +781,17 @@ class Executor:
                 .strip()[-2000:],
             )
             self._perf_process = None
+            self._perf_timeline_anchor_ns = None
             return
-        self.log.info("perf recording started", pid=pid, frequency=frequency)
+        if timeline_enabled:
+            self.log.info(
+                "perf recording started",
+                pid=pid,
+                frequency=frequency,
+                timeline=True,
+            )
+        else:
+            self.log.info("perf recording started", pid=pid, frequency=frequency)
 
     def _fetch_runtime_symbols(self, container: Container, data_file: Path) -> None:
         """Place debug files for the .NET runtime where perf will look for them.
@@ -870,6 +892,10 @@ class Executor:
         recorder, self._perf_process = self._perf_process, None
         perf_dir, self._perf_dir = self._perf_dir, None
         pid, self._perf_host_pid = self._perf_host_pid, None
+        timeline_anchor_ns, self._perf_timeline_anchor_ns = (
+            self._perf_timeline_anchor_ns,
+            None,
+        )
         if recorder is None or perf_dir is None or pid is None:
             return
         try:
@@ -933,11 +959,48 @@ class Executor:
             )
             return
 
-        folded = fold_perf_script(script.stdout)
+        timeline: list[tuple[int, int, str]] | None = None
+        missing_timestamps = 0
+        if timeline_anchor_ns is None:
+            folded = fold_perf_script(script.stdout)
+        else:
+            folded, timeline, missing_timestamps = fold_perf_script_with_timeline(
+                script.stdout, timeline_anchor_ns
+            )
         (perf_dir / "perf.folded").write_text(
             "\n".join(folded) + "\n", encoding="utf-8"
         )
         self.log.info("perf profile folded", **summarize_folded(folded))
+        if timeline_anchor_ns is not None:
+            timeline_path = perf_dir / "perf-timeline.tsv"
+            try:
+                timeline_path.unlink(missing_ok=True)
+            except OSError as error:
+                self.log.warning(
+                    "could not remove stale perf timeline",
+                    path=timeline_path,
+                    error=str(error),
+                )
+            if missing_timestamps:
+                self.log.warning(
+                    "perf timeline omitted because sample timestamps could not be parsed",
+                    unparseable_samples=missing_timestamps,
+                )
+            else:
+                try:
+                    write_perf_timeline(timeline_path, timeline or [])
+                except OSError as error:
+                    self.log.warning(
+                        "could not write perf timeline",
+                        path=timeline_path,
+                        error=str(error),
+                    )
+                else:
+                    self.log.info(
+                        "perf timeline written",
+                        path=timeline_path,
+                        samples=sum(row[1] for row in timeline or []),
+                    )
 
     def first_payload_parent_number(self) -> int | None:
         skip = self.config.k6_payloads_skip or 0
