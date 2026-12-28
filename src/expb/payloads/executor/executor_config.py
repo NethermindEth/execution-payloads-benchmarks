@@ -294,7 +294,7 @@ class ExecutorConfig:
             container_ip = container.attrs["NetworkSettings"]["Networks"][network.name][
                 "IPAddress"
             ]
-            return f"http://{container_ip}:{CLIENT_RPC_PORT}"
+            return f"http://{container_ip}:{self.execution_client.value.json_rpc_port}"
         else:
             raise ValueError("Container attributes are not available")
 

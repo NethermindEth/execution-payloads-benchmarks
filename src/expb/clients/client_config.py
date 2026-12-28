@@ -23,6 +23,10 @@ class ClientConfig:
         entrypoint: str | None = None,
         networks: tuple[Network, ...] = (Network.MAINNET,),
         docker_entrypoint: list[str] | None = None,
+        json_rpc_port: int = CLIENT_RPC_PORT,
+        json_rpc_requires_jwt: bool = False,
+        docker_security_opt: list[str] = [],
+        docker_ulimits: list[dict[str, str | int]] = [],
     ):
         self.name = name
         self.default_image = default_image
@@ -33,6 +37,12 @@ class ClientConfig:
         self.entrypoint = entrypoint
         self.networks = networks
         self.docker_entrypoint = docker_entrypoint
+        # Port and authentication of the eth_blockNumber readiness probe.
+        self.json_rpc_port = json_rpc_port
+        self.json_rpc_requires_jwt = json_rpc_requires_jwt
+        # Container options the client cannot run without, merged with the scenario's.
+        self.docker_security_opt = docker_security_opt
+        self.docker_ulimits = docker_ulimits
 
     def supports_network(self, network: Network) -> bool:
         return network in self.networks

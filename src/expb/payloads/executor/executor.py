@@ -18,6 +18,7 @@ from typing import Any
 
 import docker
 import docker.errors
+import docker.types
 import requests
 from docker.models.containers import Container
 from docker.models.networks import Network
@@ -48,6 +49,7 @@ from expb.payloads.executor.services.payload_server import (
 )
 from expb.payloads.executor.services.snapshots import setup_snapshot_service
 from expb.payloads.utils.cpu import CpuStabilizer, SmtStabilizer, TimerStabilizer
+from expb.payloads.utils.jwt import JWTProvider
 from expb.payloads.utils.networking import limit_container_bandwidth
 
 PER_PAYLOAD_METRIC_LOG_PATTERN = re.compile(
@@ -320,7 +322,7 @@ class Executor:
 
     def pull_docker_images(self) -> None:
         self.log.info("updating docker images")
-        self.config.docker_client.images.pull(self.config.execution_client_image)
+        self._pull_or_use_local_image(self.config.execution_client_image)
         self.config.docker_client.images.pull(self.config.get_k6_container_image())
         self.config.docker_client.images.pull(self.config.get_alloy_container_image())
         if self.config.uses_p2p:
@@ -332,7 +334,8 @@ class Executor:
         self.log.info("docker images updated")
 
     def _pull_or_use_local_image(self, image: str) -> None:
-        # The default feeder image is built locally from p2p-feeder/ and is not in any registry.
+        # The default feeder image is built locally from p2p-feeder/ and is not in any registry; a
+        # client image from a private registry may have been pulled ahead with credentials expb lacks.
         try:
             self.config.docker_client.images.pull(image)
         except docker.errors.APIError as e:
@@ -717,8 +720,17 @@ class Executor:
             run_kwargs["cpuset_cpus"] = self.config.resources.cpuset
         if self.config.resources and self.config.resources.mem_swappiness is not None:
             run_kwargs["mem_swappiness"] = self.config.resources.mem_swappiness
-        if self.config.execution_client_security_opt:
-            run_kwargs["security_opt"] = self.config.execution_client_security_opt
+        security_opt = (
+            self.config.execution_client.value.docker_security_opt
+            + self.config.execution_client_security_opt
+        )
+        if security_opt:
+            run_kwargs["security_opt"] = security_opt
+        if self.config.execution_client.value.docker_ulimits:
+            run_kwargs["ulimits"] = [
+                docker.types.Ulimit(**ulimit)
+                for ulimit in self.config.execution_client.value.docker_ulimits
+            ]
         if self.config.execution_client_cap_add:
             run_kwargs["cap_add"] = self.config.execution_client_cap_add
         if container_network is not None:
@@ -994,6 +1006,11 @@ class Executor:
         execution_client_rpc_url: str,
     ) -> None:
         headers = {"Content-Type": "application/json"}
+        jwt_provider = (
+            JWTProvider(self.config.jwt_secret_file)
+            if self.config.execution_client.value.json_rpc_requires_jwt
+            else None
+        )
         payload = {
             "jsonrpc": "2.0",
             "method": "eth_blockNumber",
@@ -1018,6 +1035,8 @@ class Executor:
         rpc_available = False
         last_head = None
         for attempt in range(1, max_attempts + 1):
+            if jwt_provider is not None:
+                headers["Authorization"] = f"Bearer {jwt_provider.get_jwt()}"
             try:
                 response = requests.post(
                     execution_client_rpc_url,

@@ -64,6 +64,8 @@ The tool supports multiple Ethereum execution clients, each with their own confi
 - Ethrex
 - NimbusEL
 - XDPoSChain (`xdposchain`, XDC only)
+- Skiff (`skiff`, needs seccomp=unconfined and memlock, set by its config)
+- asmeth (`asmeth`, readiness probe on the JWT Engine port)
 
 Each client implementation extends `ClientConfig` and defines:
 
@@ -285,7 +287,7 @@ The YAML configuration file ([example-expb.yaml](example-expb.yaml)) defines:
 
 ### Scenario Configuration Keys
 
-- `client` - Execution client (nethermind, besu, geth, reth, erigon, ethrex, nimbusel, xdposchain)
+- `client` - Execution client (nethermind, besu, geth, reth, erigon, ethrex, nimbusel, xdposchain, skiff, asmeth)
 - `snapshot_source` - Path to snapshot directory or ZFS snapshot name
 - `payloads` - Path to payloads JSONL file
 - `fcus` - Path to forkchoice updates JSONL file (Engine API networks only)
