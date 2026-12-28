@@ -22,6 +22,7 @@ def scenario_inputs(tmp_path: Path) -> tuple[Scenario, ScenariosPaths]:
         skip=7,
         amount=100,
         warmup=3,
+        warmup_wait=9,
     )
     return scenario, ScenariosPaths(work=tmp_path / "work", outputs=tmp_path / "outputs")
 
@@ -86,5 +87,47 @@ def test_skip_override_rejects_invalid_values(
     with pytest.raises(
         ValueError,
         match="EXPB_SKIP_OVERRIDE must be a nonnegative integer",
+    ):
+        create_config(monkeypatch, scenario_inputs)
+
+
+@pytest.mark.parametrize(
+    ("override", "expected"),
+    [(None, 9), ("0", 0), ("11", 11)],
+)
+def test_warmup_wait_override_sets_k6_wait_and_argument(
+    monkeypatch: pytest.MonkeyPatch,
+    scenario_inputs: tuple[Scenario, ScenariosPaths],
+    override: str | None,
+    expected: int,
+):
+    if override is None:
+        monkeypatch.delenv("EXPB_WARMUP_WAIT_OVERRIDE", raising=False)
+    else:
+        monkeypatch.setenv("EXPB_WARMUP_WAIT_OVERRIDE", override)
+
+    config = create_config(monkeypatch, scenario_inputs)
+
+    assert config.k6_warmup_wait == expected
+    command = config.get_k6_command(
+        execution_client_engine_url="http://execution-client:8551",
+        payload_server_url="http://payload-server:8080",
+        collect_per_payload_metrics=False,
+        enable_logging=False,
+        per_payload_metrics_logs=False,
+    )
+    assert f"--env=EXPB_WARMUP_WAIT={expected}" in command
+
+
+@pytest.mark.parametrize("override", ["", "-1", "1.5", "many"])
+def test_warmup_wait_override_rejects_invalid_values(
+    monkeypatch: pytest.MonkeyPatch,
+    scenario_inputs: tuple[Scenario, ScenariosPaths],
+    override: str,
+):
+    monkeypatch.setenv("EXPB_WARMUP_WAIT_OVERRIDE", override)
+
+    with pytest.raises(
+        ValueError, match="EXPB_WARMUP_WAIT_OVERRIDE must be a nonnegative integer"
     ):
         create_config(monkeypatch, scenario_inputs)

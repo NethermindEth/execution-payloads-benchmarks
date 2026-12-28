@@ -104,6 +104,17 @@ class ExecutorConfig:
         self.k6_warmup_wait: int = scenario.warmup_wait
         self.k6_payloads_skip: int | None = scenario.payloads_skip
         self.k6_payloads_warmup: int | None = scenario.payloads_warmup
+        # EXPB_WARMUP_WAIT_OVERRIDE changes the wait between warmup and measured
+        # payloads without editing the scenario.
+        _warmup_wait_override = os.environ.get("EXPB_WARMUP_WAIT_OVERRIDE")
+        if _warmup_wait_override is not None:
+            if not _warmup_wait_override.isdecimal():
+                raise ValueError(
+                    "EXPB_WARMUP_WAIT_OVERRIDE must be a nonnegative integer, "
+                    f"got '{_warmup_wait_override}'"
+                )
+            self.k6_warmup_wait = int(_warmup_wait_override)
+
         # EXPB_SKIP_OVERRIDE changes the number of payloads skipped before the
         # configured warmup and measured payloads, without editing the scenario.
         _skip_override = os.environ.get("EXPB_SKIP_OVERRIDE")
